@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell, Notification } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell, screen } = require('electron');
 const path = require('path');
 
 const APP_URL = 'https://hugghjbvu.github.io/sitedrop-office/#office';
@@ -10,30 +10,179 @@ let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let appIcon = null;
+let activeToast = null;
+let toastTimer = null;
 
-function showNativeToast(title, body) {
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function closeActiveToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (activeToast && !activeToast.isDestroyed()) {
+    activeToast.close();
+  }
+  activeToast = null;
+}
+
+function showFloatingToast(title, body) {
   try {
-    if (Notification.isSupported()) {
-      const n = new Notification({
-        title: title || 'Site Drop',
-        body: body || '',
-        icon: appIcon || undefined,
-        silent: true
-      });
-      n.on('click', () => {
+    closeActiveToast();
+
+    const { workArea } = screen.getPrimaryDisplay();
+    const width = 360;
+    const height = 96;
+    const x = workArea.x + workArea.width - width - 16;
+    const y = workArea.y + workArea.height - height - 16;
+
+    const safeTitle = escapeHtml(title || 'Site Drop');
+    const safeBody = escapeHtml(body || 'New message received');
+    const isUrgent = String(title || '').toUpperCase().includes('URGENT');
+    const accent = isUrgent ? '#EF4444' : '#F97316';
+
+    const toastWin = new BrowserWindow({
+      width,
+      height,
+      x,
+      y,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      resizable: false,
+      movable: false,
+      focusable: false,
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    activeToast = toastWin;
+
+    const html = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+  html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; user-select: none; }
+  .card {
+    width: 100%; height: 100%;
+    background: #111827;
+    color: #ffffff;
+    border-radius: 12px;
+    border: 1px solid rgba(255,255,255,0.12);
+    border-left: 5px solid ${accent};
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.35);
+    animation: slideIn 0.22s ease-out;
+  }
+  @keyframes slideIn {
+    from { transform: translateX(30px); opacity: 0; }
+    to { transform: translateX(0); opacity: 1; }
+  }
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 4px;
+  }
+  .brand {
+    font-size: 11px;
+    font-weight: 600;
+    color: ${accent};
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+  }
+  .close {
+    width: 22px; height: 22px;
+    border: none;
+    background: rgba(255,255,255,0.08);
+    color: #9CA3AF;
+    border-radius: 6px;
+    font-size: 14px;
+    line-height: 22px;
+    text-align: center;
+    cursor: pointer;
+  }
+  .close:hover { background: rgba(255,255,255,0.18); color: #fff; }
+  .title {
+    font-size: 14px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-bottom: 2px;
+  }
+  .body {
+    font-size: 12.5px;
+    color: #D1D5DB;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+</style>
+</head>
+<body>
+  <div class="card" id="card">
+    <div class="top">
+      <span class="brand">Site Drop</span>
+      <button class="close" id="closeBtn">&times;</button>
+    </div>
+    <div class="title">${safeTitle}</div>
+    <div class="body">${safeBody}</div>
+  </div>
+  <script>
+    document.getElementById('closeBtn').addEventListener('click', function(e) {
+      e.stopPropagation();
+      console.log('__TOAST_CLOSE__');
+    });
+    document.getElementById('card').addEventListener('click', function() {
+      console.log('__TOAST_CLICK__');
+    });
+  </script>
+</body>
+</html>`;
+
+    toastWin.webContents.on('console-message', (event, level, message) => {
+      if (message === '__TOAST_CLOSE__') {
+        closeActiveToast();
+      } else if (message === '__TOAST_CLICK__') {
+        closeActiveToast();
         if (mainWindow) {
           if (mainWindow.isMinimized()) mainWindow.restore();
           mainWindow.show();
           mainWindow.focus();
         }
-      });
-      n.show();
-    } else if (tray) {
-      tray.displayBalloon({
-        title: title || 'Site Drop',
-        content: body || ''
-      });
-    }
+      }
+    });
+
+    toastWin.once('ready-to-show', () => {
+      if (!toastWin.isDestroyed()) {
+        toastWin.setAlwaysOnTop(true, 'screen-saver');
+        toastWin.showInactive();
+      }
+    });
+
+    toastWin.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+
+    toastTimer = setTimeout(() => {
+      closeActiveToast();
+    }, isUrgent ? 9000 : 6000);
   } catch (e) {}
 }
 
@@ -126,7 +275,7 @@ function createWindow() {
     if (typeof message === 'string' && message.startsWith('__SITEDROP_NOTIFY__')) {
       try {
         const data = JSON.parse(message.slice('__SITEDROP_NOTIFY__'.length));
-        showNativeToast(data.title, data.body);
+        showFloatingToast(data.title, data.body);
       } catch (e) {}
     }
   });
@@ -177,7 +326,7 @@ function createTray() {
       {
         label: 'Test Notification',
         click: () => {
-          showNativeToast('Site Drop', 'Notifications are working!');
+          showFloatingToast('Subhan Ali', 'Test notification is working!');
         }
       },
       {
@@ -200,6 +349,7 @@ function createTray() {
         label: 'Quit Site Drop',
         click: () => {
           isQuitting = true;
+          closeActiveToast();
           app.quit();
         }
       }
@@ -221,4 +371,5 @@ function createTray() {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  closeActiveToast();
 });
