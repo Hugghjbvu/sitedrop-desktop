@@ -1,5 +1,6 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell, screen } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell, screen, ipcMain, dialog } = require('electron');
 const path = require('path');
+const fs = require('fs');
 
 const APP_URL = 'https://hugghjbvu.github.io/sitedrop-office/#office';
 const APP_ID = 'com.sitedrop.office';
@@ -12,6 +13,58 @@ let isQuitting = false;
 let appIcon = null;
 let activeToast = null;
 let toastTimer = null;
+
+function getConfigPath() {
+  return path.join(app.getPath('userData'), 'sitedrop-config.json');
+}
+
+function getDefaultFolder() {
+  return path.join(app.getPath('downloads'), 'SiteDrop');
+}
+
+function loadConfig() {
+  const fallback = { enabled: true, folderPath: getDefaultFolder() };
+  try {
+    const raw = fs.readFileSync(getConfigPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return {
+      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+      folderPath: typeof parsed.folderPath === 'string' && parsed.folderPath.trim()
+        ? parsed.folderPath.trim()
+        : fallback.folderPath
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveConfig(cfg) {
+  try {
+    fs.mkdirSync(path.dirname(getConfigPath()), { recursive: true });
+    fs.writeFileSync(getConfigPath(), JSON.stringify(cfg, null, 2), 'utf8');
+  } catch {}
+  return cfg;
+}
+
+function sanitizeWinName(name, fallback) {
+  const cleaned = String(name || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    .replace(/\.+$/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
+function getUniqueFilePath(dir, fileName) {
+  const ext = path.extname(fileName);
+  const base = path.basename(fileName, ext);
+  let candidate = path.join(dir, fileName);
+  let count = 1;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${base} (${count})${ext}`);
+    count += 1;
+  }
+  return candidate;
+}
 
 function escapeHtml(str) {
   return String(str || '')
@@ -95,46 +148,15 @@ function showFloatingToast(title, body) {
     from { transform: translateX(30px); opacity: 0; }
     to { transform: translateX(0); opacity: 1; }
   }
-  .top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 4px;
-  }
-  .brand {
-    font-size: 11px;
-    font-weight: 600;
-    color: ${accent};
-    letter-spacing: 0.3px;
-    text-transform: uppercase;
-  }
+  .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  .brand { font-size: 11px; font-weight: 600; color: ${accent}; letter-spacing: 0.3px; text-transform: uppercase; }
   .close {
-    width: 22px; height: 22px;
-    border: none;
-    background: rgba(255,255,255,0.08);
-    color: #9CA3AF;
-    border-radius: 6px;
-    font-size: 14px;
-    line-height: 22px;
-    text-align: center;
-    cursor: pointer;
+    width: 22px; height: 22px; border: none; background: rgba(255,255,255,0.08);
+    color: #9CA3AF; border-radius: 6px; font-size: 14px; line-height: 22px; text-align: center; cursor: pointer;
   }
   .close:hover { background: rgba(255,255,255,0.18); color: #fff; }
-  .title {
-    font-size: 14px;
-    font-weight: 700;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    margin-bottom: 2px;
-  }
-  .body {
-    font-size: 12.5px;
-    color: #D1D5DB;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .title { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 2px; }
+  .body { font-size: 12.5px; color: #D1D5DB; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
 <body>
@@ -186,6 +208,76 @@ function showFloatingToast(title, body) {
   } catch (e) {}
 }
 
+function registerIpcHandlers() {
+  ipcMain.on('sitedrop:notify', (_, data) => {
+    showFloatingToast(data && data.title, data && data.body);
+  });
+
+  ipcMain.handle('sitedrop:get-autosave', () => {
+    const cfg = loadConfig();
+    try { fs.mkdirSync(cfg.folderPath, { recursive: true }); } catch {}
+    return cfg;
+  });
+
+  ipcMain.handle('sitedrop:pick-autosave-folder', async () => {
+    const cfg = loadConfig();
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose Site Drop Auto-Save Folder',
+      defaultPath: cfg.folderPath,
+      properties: ['openDirectory', 'createDirectory']
+    });
+    if (result.canceled || !result.filePaths || !result.filePaths[0]) {
+      return { ...cfg, canceled: true };
+    }
+    const updated = saveConfig({ enabled: true, folderPath: result.filePaths[0] });
+    return { ...updated, canceled: false };
+  });
+
+  ipcMain.handle('sitedrop:toggle-autosave', (_, enabled) => {
+    const cfg = loadConfig();
+    return saveConfig({ ...cfg, enabled: Boolean(enabled) });
+  });
+
+  ipcMain.handle('sitedrop:open-autosave-folder', async () => {
+    const cfg = loadConfig();
+    try { fs.mkdirSync(cfg.folderPath, { recursive: true }); } catch {}
+    await shell.openPath(cfg.folderPath);
+    return { ok: true };
+  });
+
+  ipcMain.handle('sitedrop:save-file', async (_, payload) => {
+    try {
+      const cfg = loadConfig();
+      if (!cfg.enabled || !cfg.folderPath) {
+        return { ok: false, reason: 'disabled' };
+      }
+      const safeFolder = sanitizeWinName(payload && payload.folderName, 'General');
+      const safeFile = sanitizeWinName(payload && payload.fileName, 'file');
+      const targetDir = path.join(cfg.folderPath, safeFolder);
+      fs.mkdirSync(targetDir, { recursive: true });
+
+      let buffer = null;
+      if (payload && payload.bytes) {
+        buffer = Buffer.from(payload.bytes);
+      } else if (payload && typeof payload.fileUrl === 'string' && payload.fileUrl.startsWith('https://')) {
+        const res = await fetch(payload.fileUrl);
+        if (!res.ok) throw new Error('Download failed');
+        buffer = Buffer.from(await res.arrayBuffer());
+      }
+
+      if (!buffer || buffer.length === 0) {
+        return { ok: false, reason: 'empty' };
+      }
+
+      const finalPath = getUniqueFilePath(targetDir, safeFile);
+      await fs.promises.writeFile(finalPath, buffer);
+      return { ok: true, savedPath: finalPath };
+    } catch (err) {
+      return { ok: false, reason: err && err.message ? err.message : 'write-failed' };
+    }
+  });
+}
+
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
@@ -218,6 +310,7 @@ if (!gotTheLock) {
       callback(allowed.includes(permission));
     });
 
+    registerIpcHandlers();
     createWindow();
     createTray();
   });
@@ -231,10 +324,9 @@ function injectNotificationBridge() {
       window.__siteDropNotifPatched = true;
       function NativeNotification(title, options) {
         try {
-          console.log('__SITEDROP_NOTIFY__' + JSON.stringify({
-            title: String(title || 'Site Drop'),
-            body: String((options && options.body) || '')
-          }));
+          if (window.siteDropDesktop && typeof window.siteDropDesktop.notify === 'function') {
+            window.siteDropDesktop.notify(String(title || 'Site Drop'), String((options && options.body) || ''));
+          }
         } catch (e) {}
         this.close = function() {};
       }
@@ -259,6 +351,7 @@ function createWindow() {
     autoHideMenuBar: true,
     backgroundColor: '#ffffff',
     webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false
     }
@@ -270,15 +363,6 @@ function createWindow() {
 
   mainWindow.webContents.on('dom-ready', injectNotificationBridge);
   mainWindow.webContents.on('did-finish-load', injectNotificationBridge);
-
-  mainWindow.webContents.on('console-message', (event, level, message) => {
-    if (typeof message === 'string' && message.startsWith('__SITEDROP_NOTIFY__')) {
-      try {
-        const data = JSON.parse(message.slice('__SITEDROP_NOTIFY__'.length));
-        showFloatingToast(data.title, data.body);
-      } catch (e) {}
-    }
-  });
 
   mainWindow.on('page-title-updated', (e) => {
     e.preventDefault();
@@ -321,6 +405,14 @@ function createTray() {
             mainWindow.show();
             mainWindow.focus();
           }
+        }
+      },
+      {
+        label: 'Open Auto-Save Folder',
+        click: () => {
+          const cfg = loadConfig();
+          try { fs.mkdirSync(cfg.folderPath, { recursive: true }); } catch {}
+          shell.openPath(cfg.folderPath);
         }
       },
       {
