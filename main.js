@@ -9,6 +9,33 @@ app.setAppUserModelId(APP_ID);
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
+let appIcon = null;
+
+function showNativeToast(title, body) {
+  try {
+    if (Notification.isSupported()) {
+      const n = new Notification({
+        title: title || 'Site Drop',
+        body: body || '',
+        icon: appIcon || undefined,
+        silent: true
+      });
+      n.on('click', () => {
+        if (mainWindow) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      });
+      n.show();
+    } else if (tray) {
+      tray.displayBalloon({
+        title: title || 'Site Drop',
+        content: body || ''
+      });
+    }
+  } catch (e) {}
+}
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -23,10 +50,14 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(() => {
+    const iconPath = path.join(__dirname, 'icon.png');
+    appIcon = nativeImage.createFromPath(iconPath);
+
     if (app.isPackaged) {
       app.setLoginItemSettings({ openAtLogin: true });
     }
 
+    session.defaultSession.setPermissionCheckHandler(() => true);
     session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
       const allowed = [
         'notifications',
@@ -43,16 +74,39 @@ if (!gotTheLock) {
   });
 }
 
-function createWindow() {
-  const iconPath = path.join(__dirname, 'icon.png');
+function injectNotificationBridge() {
+  if (!mainWindow) return;
+  mainWindow.webContents.executeJavaScript(`
+    (function() {
+      if (window.__siteDropNotifPatched) return;
+      window.__siteDropNotifPatched = true;
+      function NativeNotification(title, options) {
+        try {
+          console.log('__SITEDROP_NOTIFY__' + JSON.stringify({
+            title: String(title || 'Site Drop'),
+            body: String((options && options.body) || '')
+          }));
+        } catch (e) {}
+        this.close = function() {};
+      }
+      NativeNotification.permission = 'granted';
+      NativeNotification.requestPermission = function(cb) {
+        if (typeof cb === 'function') cb('granted');
+        return Promise.resolve('granted');
+      };
+      window.Notification = NativeNotification;
+    })();
+  `).catch(() => {});
+}
 
+function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 960,
     minHeight: 640,
     title: 'Site Drop',
-    icon: iconPath,
+    icon: appIcon,
     autoHideMenuBar: true,
     backgroundColor: '#ffffff',
     webPreferences: {
@@ -65,48 +119,14 @@ function createWindow() {
   mainWindow.maximize();
   mainWindow.loadURL(APP_URL);
 
-  mainWindow.webContents.on('did-finish-load', () => {
-    mainWindow.webContents.executeJavaScript(`
-      (function() {
-        function NativeNotification(title, options) {
-          try {
-            console.log('__SITEDROP_NOTIFY__' + JSON.stringify({
-              title: String(title || 'Site Drop'),
-              body: String((options && options.body) || '')
-            }));
-          } catch (e) {}
-          this.close = function() {};
-        }
-        NativeNotification.permission = 'granted';
-        NativeNotification.requestPermission = function(cb) {
-          if (typeof cb === 'function') cb('granted');
-          return Promise.resolve('granted');
-        };
-        window.Notification = NativeNotification;
-      })();
-    `).catch(() => {});
-  });
+  mainWindow.webContents.on('dom-ready', injectNotificationBridge);
+  mainWindow.webContents.on('did-finish-load', injectNotificationBridge);
 
   mainWindow.webContents.on('console-message', (event, level, message) => {
     if (typeof message === 'string' && message.startsWith('__SITEDROP_NOTIFY__')) {
       try {
         const data = JSON.parse(message.slice('__SITEDROP_NOTIFY__'.length));
-        if (Notification.isSupported()) {
-          const n = new Notification({
-            title: data.title || 'Site Drop',
-            body: data.body || '',
-            icon: iconPath,
-            silent: true
-          });
-          n.on('click', () => {
-            if (mainWindow) {
-              if (mainWindow.isMinimized()) mainWindow.restore();
-              mainWindow.show();
-              mainWindow.focus();
-            }
-          });
-          n.show();
-        }
+        showNativeToast(data.title, data.body);
       } catch (e) {}
     }
   });
@@ -138,8 +158,7 @@ function createWindow() {
 }
 
 function createTray() {
-  const iconPath = path.join(__dirname, 'icon.png');
-  const trayIcon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  const trayIcon = appIcon.resize({ width: 16, height: 16 });
   tray = new Tray(trayIcon);
   tray.setToolTip('Site Drop - Office File Desk');
 
@@ -153,6 +172,12 @@ function createTray() {
             mainWindow.show();
             mainWindow.focus();
           }
+        }
+      },
+      {
+        label: 'Test Notification',
+        click: () => {
+          showNativeToast('Site Drop', 'Notifications are working!');
         }
       },
       {
