@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell, Notification } = require('electron');
 const path = require('path');
 
 const APP_URL = 'https://hugghjbvu.github.io/sitedrop-office/#office';
@@ -64,6 +64,52 @@ function createWindow() {
   mainWindow.setMenuBarVisibility(false);
   mainWindow.maximize();
   mainWindow.loadURL(APP_URL);
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    mainWindow.webContents.executeJavaScript(`
+      (function() {
+        function NativeNotification(title, options) {
+          try {
+            console.log('__SITEDROP_NOTIFY__' + JSON.stringify({
+              title: String(title || 'Site Drop'),
+              body: String((options && options.body) || '')
+            }));
+          } catch (e) {}
+          this.close = function() {};
+        }
+        NativeNotification.permission = 'granted';
+        NativeNotification.requestPermission = function(cb) {
+          if (typeof cb === 'function') cb('granted');
+          return Promise.resolve('granted');
+        };
+        window.Notification = NativeNotification;
+      })();
+    `).catch(() => {});
+  });
+
+  mainWindow.webContents.on('console-message', (event, level, message) => {
+    if (typeof message === 'string' && message.startsWith('__SITEDROP_NOTIFY__')) {
+      try {
+        const data = JSON.parse(message.slice('__SITEDROP_NOTIFY__'.length));
+        if (Notification.isSupported()) {
+          const n = new Notification({
+            title: data.title || 'Site Drop',
+            body: data.body || '',
+            icon: iconPath,
+            silent: true
+          });
+          n.on('click', () => {
+            if (mainWindow) {
+              if (mainWindow.isMinimized()) mainWindow.restore();
+              mainWindow.show();
+              mainWindow.focus();
+            }
+          });
+          n.show();
+        }
+      } catch (e) {}
+    }
+  });
 
   mainWindow.on('page-title-updated', (e) => {
     e.preventDefault();
