@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -64,8 +67,12 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npx electron-builder --win nsis --publish never
 
-      - name: Upload SiteDrop-Setup.exe
-        uses: actions/upload-artifact@v4
+      - name: Publish Fast Direct EXE Download
+        uses: softprops/action-gh-release@v2
         with:
-          name: SiteDrop-Setup-Windows
-          path: dist/SiteDrop-Setup.exe
+          tag_name: latest
+          name: Site Drop Desktop
+          files: dist/SiteDrop-Setup.exe
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
