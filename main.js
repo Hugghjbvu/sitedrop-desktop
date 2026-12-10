@@ -11,6 +11,7 @@ let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let appIcon = null;
+let appIconDataUrl = '';
 let activeToast = null;
 let toastTimer = null;
 
@@ -91,15 +92,30 @@ function showFloatingToast(title, body) {
     closeActiveToast();
 
     const { workArea } = screen.getPrimaryDisplay();
-    const width = 360;
-    const height = 96;
+    const width = 385;
+    const height = 118;
     const x = workArea.x + workArea.width - width - 16;
     const y = workArea.y + workArea.height - height - 16;
 
-    const safeTitle = escapeHtml(title || 'Site Drop');
+    const rawTitle = String(title || 'Site Drop').trim();
+    const isUrgent = rawTitle.toUpperCase().includes('URGENT');
+    const cleanTitle = rawTitle.replace(/^URGENT\s*[·:\-–—]?\s*/i, '').trim() || 'Site Drop';
+
+    let senderName = cleanTitle;
+    let dept = '';
+    const deptMatch = cleanTitle.match(/^(.+?)\s*\(([^)]+)\)$/);
+    if (deptMatch) {
+      senderName = deptMatch[1].trim();
+      dept = deptMatch[2].trim();
+    }
+
+    const timeStr = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const safeSender = escapeHtml(senderName);
+    const safeDept = escapeHtml(dept);
     const safeBody = escapeHtml(body || 'New message received');
-    const isUrgent = String(title || '').toUpperCase().includes('URGENT');
+    const safeTime = escapeHtml(timeStr);
     const accent = isUrgent ? '#EF4444' : '#F97316';
+    const durationMs = 7000;
 
     const toastWin = new BrowserWindow({
       width,
@@ -122,6 +138,13 @@ function showFloatingToast(title, body) {
 
     activeToast = toastWin;
 
+    const iconHtml = appIconDataUrl
+      ? `<img src="${appIconDataUrl}" class="icon-img" alt="" />`
+      : `<div class="icon-fallback">SD</div>`;
+
+    const urgentBadge = isUrgent ? `<span class="urgent-badge">URGENT</span>` : '';
+    const deptBadge = safeDept ? `<span class="dept-badge">${safeDept}</span>` : '';
+
     const html = `<!DOCTYPE html>
 <html>
 <head>
@@ -130,43 +153,97 @@ function showFloatingToast(title, body) {
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
   html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; user-select: none; }
   .card {
+    position: relative;
     width: 100%; height: 100%;
-    background: #111827;
+    background: linear-gradient(145deg, #111827 0%, #1E293B 100%);
     color: #ffffff;
-    border-radius: 12px;
-    border: 1px solid rgba(255,255,255,0.12);
-    border-left: 5px solid ${accent};
-    padding: 12px 14px;
+    border-radius: 14px;
+    border: 1px solid rgba(255,255,255,0.14);
+    border-left: 4px solid ${accent};
+    padding: 11px 14px 14px 12px;
     display: flex;
-    flex-direction: column;
-    justify-content: center;
+    align-items: center;
+    gap: 12px;
     cursor: pointer;
-    box-shadow: 0 10px 25px rgba(0,0,0,0.35);
-    animation: slideIn 0.22s ease-out;
+    box-shadow: 0 14px 32px rgba(0,0,0,0.42);
+    overflow: hidden;
+    animation: slideIn 0.24s cubic-bezier(0.16, 1, 0.3, 1);
   }
   @keyframes slideIn {
-    from { transform: translateX(30px); opacity: 0; }
+    from { transform: translateX(36px); opacity: 0; }
     to { transform: translateX(0); opacity: 1; }
   }
-  .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
-  .brand { font-size: 11px; font-weight: 600; color: ${accent}; letter-spacing: 0.3px; text-transform: uppercase; }
+  .icon-wrap {
+    position: relative;
+    width: 44px; height: 44px;
+    border-radius: 11px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.1);
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .icon-img { width: 34px; height: 34px; border-radius: 8px; display: block; }
+  .icon-fallback { font-size: 14px; font-weight: 800; color: ${accent}; }
+  .content { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .meta-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .brand { font-size: 10.5px; font-weight: 700; color: ${accent}; letter-spacing: 0.5px; text-transform: uppercase; }
+  .time { font-size: 10.5px; color: #94A3B8; }
+  .urgent-badge {
+    font-size: 9.5px; font-weight: 800; color: #fff; background: #EF4444;
+    padding: 1px 6px; border-radius: 999px; letter-spacing: 0.4px;
+  }
   .close {
     width: 22px; height: 22px; border: none; background: rgba(255,255,255,0.08);
-    color: #9CA3AF; border-radius: 6px; font-size: 14px; line-height: 22px; text-align: center; cursor: pointer;
+    color: #94A3B8; border-radius: 6px; font-size: 14px; line-height: 22px; text-align: center; cursor: pointer; flex-shrink: 0;
   }
-  .close:hover { background: rgba(255,255,255,0.18); color: #fff; }
-  .title { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 2px; }
-  .body { font-size: 12.5px; color: #D1D5DB; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .close:hover { background: rgba(255,255,255,0.2); color: #fff; }
+  .sender-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .sender {
+    font-size: 14px; font-weight: 700; color: #F8FAFC;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .dept-badge {
+    font-size: 10.5px; font-weight: 600; color: #CBD5E1;
+    background: rgba(255,255,255,0.1);
+    padding: 1px 7px; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
+  }
+  .body {
+    font-size: 12.5px; color: #E2E8F0; line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; word-break: break-word;
+  }
+  .progress {
+    position: absolute; left: 0; bottom: 0; height: 3px; width: 100%;
+    background: ${accent}; opacity: 0.9;
+    transform-origin: left center;
+    animation: shrink ${durationMs}ms linear forwards;
+  }
+  @keyframes shrink {
+    from { transform: scaleX(1); }
+    to { transform: scaleX(0); }
+  }
 </style>
 </head>
 <body>
   <div class="card" id="card">
-    <div class="top">
-      <span class="brand">Site Drop</span>
-      <button class="close" id="closeBtn">&times;</button>
+    <div class="icon-wrap">${iconHtml}</div>
+    <div class="content">
+      <div class="top">
+        <div class="meta-left">
+          <span class="brand">Site Drop</span>
+          ${urgentBadge}
+          <span class="time">&middot; ${safeTime}</span>
+        </div>
+        <button class="close" id="closeBtn">&times;</button>
+      </div>
+      <div class="sender-row">
+        <span class="sender">${safeSender}</span>
+        ${deptBadge}
+      </div>
+      <div class="body">${safeBody}</div>
     </div>
-    <div class="title">${safeTitle}</div>
-    <div class="body">${safeBody}</div>
+    <div class="progress"></div>
   </div>
   <script>
     document.getElementById('closeBtn').addEventListener('click', function(e) {
@@ -204,7 +281,7 @@ function showFloatingToast(title, body) {
 
     toastTimer = setTimeout(() => {
       closeActiveToast();
-    }, isUrgent ? 9000 : 6000);
+    }, durationMs);
   } catch (e) {}
 }
 
@@ -293,6 +370,9 @@ if (!gotTheLock) {
   app.whenReady().then(() => {
     const iconPath = path.join(__dirname, 'icon.png');
     appIcon = nativeImage.createFromPath(iconPath);
+    try {
+      appIconDataUrl = appIcon.resize({ width: 64, height: 64 }).toDataURL();
+    } catch {}
 
     if (app.isPackaged) {
       app.setLoginItemSettings({ openAtLogin: true });
@@ -418,7 +498,7 @@ function createTray() {
       {
         label: 'Test Notification',
         click: () => {
-          showFloatingToast('Subhan Ali', 'Test notification is working!');
+          showFloatingToast('Subhan Ali (Office Staff)', 'Print — Site_Report.pdf (2.4 MB)');
         }
       },
       {
