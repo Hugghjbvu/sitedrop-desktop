@@ -1,0 +1,71 @@
+name: Build SiteDrop Windows EXE
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Prepare SiteDrop Icon
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap(256, 256)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+          $g.Clear([System.Drawing.Color]::Transparent)
+
+          $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+          $r = 48
+          $path.AddArc(8, 8, $r, $r, 180, 90)
+          $path.AddArc(248 - $r, 8, $r, $r, 270, 90)
+          $path.AddArc(248 - $r, 248 - $r, $r, $r, 0, 90)
+          $path.AddArc(8, 248 - $r, $r, $r, 90, 90)
+          $path.CloseFigure()
+
+          $bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml("#111827"))
+          $g.FillPath($bgBrush, $path)
+
+          $orange = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml("#F97316"))
+          [System.Drawing.Point[]]$arrowPts = @(
+            (New-Object System.Drawing.Point(128, 56)),
+            (New-Object System.Drawing.Point(184, 118)),
+            (New-Object System.Drawing.Point(148, 118)),
+            (New-Object System.Drawing.Point(148, 166)),
+            (New-Object System.Drawing.Point(108, 166)),
+            (New-Object System.Drawing.Point(108, 118)),
+            (New-Object System.Drawing.Point(72, 118))
+          )
+          $g.FillPolygon($orange, $arrowPts)
+          $g.FillRectangle($orange, 68, 184, 120, 20)
+
+          $outPath = Join-Path (Get-Location) "icon.png"
+          $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose()
+          $bmp.Dispose()
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Windows Installer EXE
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run build
+
+      - name: Upload SiteDrop-Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: SiteDrop-Setup-Windows
+          path: dist/SiteDrop-Setup.exe
