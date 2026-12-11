@@ -58,7 +58,7 @@ function saveConfig(cfg) {
   return cfg;
 }
 
-function getLocalLanIp() {
+function getAllLocalLanIps() {
   const ifaces = os.networkInterfaces();
   const candidates = [];
   for (const name of Object.keys(ifaces)) {
@@ -68,8 +68,52 @@ function getLocalLanIp() {
       }
     }
   }
+  return candidates;
+}
+
+function getLocalLanIp() {
+  const candidates = getAllLocalLanIps();
   const preferred = candidates.find((ip) => ip.startsWith('192.168.') || ip.startsWith('10.') || ip.startsWith('172.'));
   return preferred || candidates[0] || '';
+}
+
+function safeDecode(val) {
+  if (!val) return '';
+  const str = String(val).trim();
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
+function inferMimeFromFileName(fileName) {
+  const ext = path.extname(String(fileName || '')).toLowerCase();
+  const map = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+    '.heic': 'image/heic',
+    '.heif': 'image/heif',
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.mkv': 'video/x-matroska',
+    '.avi': 'video/x-msvideo',
+    '.webm': 'video/webm',
+    '.3gp': 'video/3gpp',
+    '.pdf': 'application/pdf',
+    '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.csv': 'text/csv',
+    '.txt': 'text/plain',
+    '.zip': 'application/zip'
+  };
+  return map[ext] || 'application/octet-stream';
 }
 
 function sanitizeWinName(name, fallback) {
@@ -290,7 +334,13 @@ function startFastLanServers() {
 
       if (req.method === 'GET' && parsedUrl.pathname === '/ping') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, pcName: activePcName, ip: getLocalLanIp(), port: LAN_HTTP_PORT }));
+        res.end(JSON.stringify({
+          ok: true,
+          pcName: activePcName,
+          ip: getLocalLanIp(),
+          ips: getAllLocalLanIps(),
+          port: LAN_HTTP_PORT
+        }));
         return;
       }
 
@@ -307,21 +357,59 @@ function startFastLanServers() {
           res.end('Not found');
           return;
         }
-        const mime = parsedUrl.searchParams.get('mime') || 'application/octet-stream';
+        const mime = parsedUrl.searchParams.get('mime') || inferMimeFromFileName(fileResolved);
         res.writeHead(200, { 'Content-Type': mime });
         fs.createReadStream(fileResolved).pipe(res);
         return;
       }
 
       if (req.method === 'POST' && parsedUrl.pathname === '/upload') {
-        const senderName = parsedUrl.searchParams.get('senderName') || 'Staff';
-        const senderRole = parsedUrl.searchParams.get('senderRole') || 'Office Staff';
-        const fileName = parsedUrl.searchParams.get('fileName') || 'file';
-        const mimeType = parsedUrl.searchParams.get('mimeType') || 'application/octet-stream';
-        const taskTag = parsedUrl.searchParams.get('taskTag') || 'Print';
-        const note = parsedUrl.searchParams.get('note') || '';
-        const targetPc = parsedUrl.searchParams.get('targetPc') || activePcName;
-        const transferId = parsedUrl.searchParams.get('transferId') || `lan_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const h = req.headers || {};
+        const senderName =
+          safeDecode(parsedUrl.searchParams.get('senderName')) ||
+          safeDecode(h['x-sender-name']) ||
+          safeDecode(h['x-staff-name']) ||
+          'Staff';
+        const senderRole =
+          safeDecode(parsedUrl.searchParams.get('senderRole')) ||
+          safeDecode(h['x-sender-role']) ||
+          safeDecode(h['x-staff-role']) ||
+          'Office Staff';
+        const fileName =
+          safeDecode(parsedUrl.searchParams.get('fileName')) ||
+          safeDecode(parsedUrl.searchParams.get('filename')) ||
+          safeDecode(h['x-file-name']) ||
+          safeDecode(h['x-filename']) ||
+          'file';
+        const rawMime =
+          safeDecode(parsedUrl.searchParams.get('mimeType')) ||
+          safeDecode(h['x-mime-type']) ||
+          safeDecode(h['x-file-type']) ||
+          safeDecode(h['content-type']) ||
+          '';
+        const mimeType =
+          rawMime && rawMime !== 'application/octet-stream'
+            ? rawMime.split(';')[0].trim()
+            : inferMimeFromFileName(fileName);
+        const taskTag =
+          safeDecode(parsedUrl.searchParams.get('taskTag')) ||
+          safeDecode(parsedUrl.searchParams.get('action')) ||
+          safeDecode(h['x-action']) ||
+          'Print';
+        const urgentParam =
+          parsedUrl.searchParams.get('urgent') ||
+          String(h['x-urgent'] || '');
+        const note =
+          safeDecode(parsedUrl.searchParams.get('note')) ||
+          (urgentParam === 'true' ? 'urgent' : '');
+        const targetPc =
+          safeDecode(parsedUrl.searchParams.get('targetPc')) ||
+          safeDecode(h['x-pc-name']) ||
+          activePcName;
+        const transferId =
+          safeDecode(parsedUrl.searchParams.get('transferId')) ||
+          safeDecode(h['x-message-id']) ||
+          `lan_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
         const cfg = loadConfig();
         const folderName = sanitizeWinName(`${senderName} - ${senderRole}`, 'General');
@@ -332,15 +420,23 @@ function startFastLanServers() {
 
         const out = fs.createWriteStream(finalPath);
         let bytesReceived = 0;
+        let aborted = false;
 
         req.on('data', (chunk) => {
           bytesReceived += chunk.length;
         });
 
+        req.on('aborted', () => {
+          aborted = true;
+          out.destroy();
+          fs.unlink(finalPath, () => {});
+        });
+
         req.pipe(out);
 
         out.on('finish', () => {
-          const isUrgent = note.toLowerCase().includes('urgent');
+          if (aborted) return;
+          const isUrgent = note.toLowerCase().includes('urgent') || urgentParam === 'true';
           const toastTitle = isUrgent ? `URGENT · ${senderName} (${senderRole})` : `${senderName} (${senderRole})`;
           showFloatingToast(toastTitle, `${taskTag} — ${fileName}`);
 
@@ -366,8 +462,11 @@ function startFastLanServers() {
         });
 
         out.on('error', () => {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false }));
+          fs.unlink(finalPath, () => {});
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false }));
+          }
         });
         return;
       }
@@ -376,6 +475,9 @@ function startFastLanServers() {
       res.end('Not found');
     });
 
+    lanHttpServer.requestTimeout = 0;
+    lanHttpServer.timeout = 0;
+    lanHttpServer.keepAliveTimeout = 0;
     lanHttpServer.listen(LAN_HTTP_PORT, '0.0.0.0');
   } catch {}
 
@@ -408,6 +510,15 @@ function registerIpcHandlers() {
       const cfg = loadConfig();
       saveConfig({ ...cfg, pcName: activePcName });
     }
+  });
+
+  ipcMain.handle('sitedrop:get-lan-info', () => {
+    return {
+      ip: getLocalLanIp(),
+      ips: getAllLocalLanIps(),
+      port: LAN_HTTP_PORT,
+      pcName: activePcName
+    };
   });
 
   ipcMain.handle('sitedrop:get-autosave', () => {
