@@ -1,9 +1,14 @@
 const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell, screen, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
+const dgram = require('dgram');
+const os = require('os');
 
 const APP_URL = 'https://hugghjbvu.github.io/sitedrop-office/#office';
 const APP_ID = 'com.sitedrop.office';
+const LAN_HTTP_PORT = 4545;
+const LAN_UDP_PORT = 4546;
 
 app.setAppUserModelId(APP_ID);
 
@@ -14,6 +19,9 @@ let appIcon = null;
 let appIconDataUrl = '';
 let activeToast = null;
 let toastTimer = null;
+let activePcName = os.hostname();
+let lanHttpServer = null;
+let lanUdpSocket = null;
 
 function getConfigPath() {
   return path.join(app.getPath('userData'), 'sitedrop-config.json');
@@ -24,7 +32,7 @@ function getDefaultFolder() {
 }
 
 function loadConfig() {
-  const fallback = { enabled: true, folderPath: getDefaultFolder() };
+  const fallback = { enabled: true, folderPath: getDefaultFolder(), pcName: os.hostname() };
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
@@ -32,7 +40,10 @@ function loadConfig() {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
       folderPath: typeof parsed.folderPath === 'string' && parsed.folderPath.trim()
         ? parsed.folderPath.trim()
-        : fallback.folderPath
+        : fallback.folderPath,
+      pcName: typeof parsed.pcName === 'string' && parsed.pcName.trim()
+        ? parsed.pcName.trim()
+        : fallback.pcName
     };
   } catch {
     return fallback;
@@ -45,6 +56,20 @@ function saveConfig(cfg) {
     fs.writeFileSync(getConfigPath(), JSON.stringify(cfg, null, 2), 'utf8');
   } catch {}
   return cfg;
+}
+
+function getLocalLanIp() {
+  const ifaces = os.networkInterfaces();
+  const candidates = [];
+  for (const name of Object.keys(ifaces)) {
+    for (const iface of ifaces[name] || []) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        candidates.push(iface.address);
+      }
+    }
+  }
+  const preferred = candidates.find((ip) => ip.startsWith('192.168.') || ip.startsWith('10.') || ip.startsWith('172.'));
+  return preferred || candidates[0] || '';
 }
 
 function sanitizeWinName(name, fallback) {
@@ -153,34 +178,18 @@ function showFloatingToast(title, body) {
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
   html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; user-select: none; }
   .card {
-    position: relative;
-    width: 100%; height: 100%;
+    position: relative; width: 100%; height: 100%;
     background: linear-gradient(145deg, #111827 0%, #1E293B 100%);
-    color: #ffffff;
-    border-radius: 14px;
-    border: 1px solid rgba(255,255,255,0.14);
-    border-left: 4px solid ${accent};
-    padding: 11px 14px 14px 12px;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    cursor: pointer;
-    box-shadow: 0 14px 32px rgba(0,0,0,0.42);
-    overflow: hidden;
+    color: #ffffff; border-radius: 14px;
+    border: 1px solid rgba(255,255,255,0.14); border-left: 4px solid ${accent};
+    padding: 11px 14px 14px 12px; display: flex; align-items: center; gap: 12px;
+    cursor: pointer; box-shadow: 0 14px 32px rgba(0,0,0,0.42); overflow: hidden;
     animation: slideIn 0.24s cubic-bezier(0.16, 1, 0.3, 1);
   }
-  @keyframes slideIn {
-    from { transform: translateX(36px); opacity: 0; }
-    to { transform: translateX(0); opacity: 1; }
-  }
+  @keyframes slideIn { from { transform: translateX(36px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
   .icon-wrap {
-    position: relative;
-    width: 44px; height: 44px;
-    border-radius: 11px;
-    background: rgba(255,255,255,0.06);
-    border: 1px solid rgba(255,255,255,0.1);
-    display: flex; align-items: center; justify-content: center;
-    flex-shrink: 0;
+    width: 44px; height: 44px; border-radius: 11px; background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.1); display: flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
   .icon-img { width: 34px; height: 34px; border-radius: 8px; display: block; }
   .icon-fallback { font-size: 14px; font-weight: 800; color: ${accent}; }
@@ -189,40 +198,18 @@ function showFloatingToast(title, body) {
   .meta-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .brand { font-size: 10.5px; font-weight: 700; color: ${accent}; letter-spacing: 0.5px; text-transform: uppercase; }
   .time { font-size: 10.5px; color: #94A3B8; }
-  .urgent-badge {
-    font-size: 9.5px; font-weight: 800; color: #fff; background: #EF4444;
-    padding: 1px 6px; border-radius: 999px; letter-spacing: 0.4px;
-  }
+  .urgent-badge { font-size: 9.5px; font-weight: 800; color: #fff; background: #EF4444; padding: 1px 6px; border-radius: 999px; letter-spacing: 0.4px; }
   .close {
     width: 22px; height: 22px; border: none; background: rgba(255,255,255,0.08);
     color: #94A3B8; border-radius: 6px; font-size: 14px; line-height: 22px; text-align: center; cursor: pointer; flex-shrink: 0;
   }
   .close:hover { background: rgba(255,255,255,0.2); color: #fff; }
   .sender-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .sender {
-    font-size: 14px; font-weight: 700; color: #F8FAFC;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .dept-badge {
-    font-size: 10.5px; font-weight: 600; color: #CBD5E1;
-    background: rgba(255,255,255,0.1);
-    padding: 1px 7px; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
-  }
-  .body {
-    font-size: 12.5px; color: #E2E8F0; line-height: 1.35;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    overflow: hidden; word-break: break-word;
-  }
-  .progress {
-    position: absolute; left: 0; bottom: 0; height: 3px; width: 100%;
-    background: ${accent}; opacity: 0.9;
-    transform-origin: left center;
-    animation: shrink ${durationMs}ms linear forwards;
-  }
-  @keyframes shrink {
-    from { transform: scaleX(1); }
-    to { transform: scaleX(0); }
-  }
+  .sender { font-size: 14px; font-weight: 700; color: #F8FAFC; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dept-badge { font-size: 10.5px; font-weight: 600; color: #CBD5E1; background: rgba(255,255,255,0.1); padding: 1px 7px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
+  .body { font-size: 12.5px; color: #E2E8F0; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+  .progress { position: absolute; left: 0; bottom: 0; height: 3px; width: 100%; background: ${accent}; opacity: 0.9; transform-origin: left center; animation: shrink ${durationMs}ms linear forwards; }
+  @keyframes shrink { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 </style>
 </head>
 <body>
@@ -285,9 +272,142 @@ function showFloatingToast(title, body) {
   } catch (e) {}
 }
 
+function startFastLanServers() {
+  try {
+    lanHttpServer = http.createServer((req, res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${LAN_HTTP_PORT}`);
+
+      if (req.method === 'GET' && parsedUrl.pathname === '/ping') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, pcName: activePcName, ip: getLocalLanIp(), port: LAN_HTTP_PORT }));
+        return;
+      }
+
+      if (req.method === 'GET' && parsedUrl.pathname === '/file') {
+        const remote = req.socket.remoteAddress || '';
+        const isLocal = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+        const reqPath = parsedUrl.searchParams.get('path') || '';
+        const cfg = loadConfig();
+        const baseResolved = path.resolve(cfg.folderPath);
+        const fileResolved = path.resolve(reqPath);
+
+        if (!isLocal || !reqPath || !fileResolved.startsWith(baseResolved) || !fs.existsSync(fileResolved)) {
+          res.writeHead(404);
+          res.end('Not found');
+          return;
+        }
+        const mime = parsedUrl.searchParams.get('mime') || 'application/octet-stream';
+        res.writeHead(200, { 'Content-Type': mime });
+        fs.createReadStream(fileResolved).pipe(res);
+        return;
+      }
+
+      if (req.method === 'POST' && parsedUrl.pathname === '/upload') {
+        const senderName = parsedUrl.searchParams.get('senderName') || 'Staff';
+        const senderRole = parsedUrl.searchParams.get('senderRole') || 'Office Staff';
+        const fileName = parsedUrl.searchParams.get('fileName') || 'file';
+        const mimeType = parsedUrl.searchParams.get('mimeType') || 'application/octet-stream';
+        const taskTag = parsedUrl.searchParams.get('taskTag') || 'Print';
+        const note = parsedUrl.searchParams.get('note') || '';
+        const targetPc = parsedUrl.searchParams.get('targetPc') || activePcName;
+        const transferId = parsedUrl.searchParams.get('transferId') || `lan_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+        const cfg = loadConfig();
+        const folderName = sanitizeWinName(`${senderName} - ${senderRole}`, 'General');
+        const safeFile = sanitizeWinName(fileName, 'file');
+        const targetDir = path.join(cfg.folderPath, folderName);
+        fs.mkdirSync(targetDir, { recursive: true });
+        const finalPath = getUniqueFilePath(targetDir, safeFile);
+
+        const out = fs.createWriteStream(finalPath);
+        let bytesReceived = 0;
+
+        req.on('data', (chunk) => {
+          bytesReceived += chunk.length;
+        });
+
+        req.pipe(out);
+
+        out.on('finish', () => {
+          const isUrgent = note.toLowerCase().includes('urgent');
+          const toastTitle = isUrgent ? `URGENT · ${senderName} (${senderRole})` : `${senderName} (${senderRole})`;
+          showFloatingToast(toastTitle, `${taskTag} — ${fileName}`);
+
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            const localFileUrl = `http://127.0.0.1:${LAN_HTTP_PORT}/file?path=${encodeURIComponent(finalPath)}&mime=${encodeURIComponent(mimeType)}`;
+            mainWindow.webContents.send('sitedrop:lan-file-received', {
+              transferId,
+              senderName,
+              senderRole,
+              fileName,
+              mimeType,
+              fileSize: bytesReceived,
+              taskTag,
+              note,
+              targetPc,
+              savedPath: finalPath,
+              fileUrl: localFileUrl
+            });
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, transferId, fileSize: bytesReceived, pcName: activePcName }));
+        });
+
+        out.on('error', () => {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false }));
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('Not found');
+    });
+
+    lanHttpServer.listen(LAN_HTTP_PORT, '0.0.0.0');
+  } catch {}
+
+  try {
+    lanUdpSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    lanUdpSocket.on('message', (msg, rinfo) => {
+      if (msg.toString('utf8').trim() === 'SITEDROP_DISCOVER') {
+        const ip = getLocalLanIp();
+        if (!ip) return;
+        const payload = Buffer.from(JSON.stringify({
+          pcName: activePcName,
+          ip,
+          port: LAN_HTTP_PORT
+        }));
+        lanUdpSocket.send(payload, 0, payload.length, rinfo.port, rinfo.address);
+      }
+    });
+    lanUdpSocket.bind(LAN_UDP_PORT, '0.0.0.0');
+  } catch {}
+}
+
 function registerIpcHandlers() {
   ipcMain.on('sitedrop:notify', (_, data) => {
     showFloatingToast(data && data.title, data && data.body);
+  });
+
+  ipcMain.on('sitedrop:set-pc-name', (_, pcName) => {
+    if (typeof pcName === 'string' && pcName.trim()) {
+      activePcName = pcName.trim();
+      const cfg = loadConfig();
+      saveConfig({ ...cfg, pcName: activePcName });
+    }
   });
 
   ipcMain.handle('sitedrop:get-autosave', () => {
@@ -306,7 +426,7 @@ function registerIpcHandlers() {
     if (result.canceled || !result.filePaths || !result.filePaths[0]) {
       return { ...cfg, canceled: true };
     }
-    const updated = saveConfig({ enabled: true, folderPath: result.filePaths[0] });
+    const updated = saveConfig({ ...cfg, enabled: true, folderPath: result.filePaths[0] });
     return { ...updated, canceled: false };
   });
 
@@ -368,6 +488,9 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(() => {
+    const initialCfg = loadConfig();
+    if (initialCfg.pcName) activePcName = initialCfg.pcName;
+
     const iconPath = path.join(__dirname, 'icon.png');
     appIcon = nativeImage.createFromPath(iconPath);
     try {
@@ -391,6 +514,7 @@ if (!gotTheLock) {
     });
 
     registerIpcHandlers();
+    startFastLanServers();
     createWindow();
     createTray();
   });
@@ -454,7 +578,8 @@ function createWindow() {
       url.startsWith('https://hugghjbvu.github.io') ||
       url.includes('supabase.co') ||
       url.includes('firebase') ||
-      url.includes('google.com')
+      url.includes('google.com') ||
+      url.startsWith('http://127.0.0.1:4545')
     ) {
       return { action: 'allow' };
     }
@@ -522,6 +647,8 @@ function createTray() {
         click: () => {
           isQuitting = true;
           closeActiveToast();
+          try { lanHttpServer && lanHttpServer.close(); } catch {}
+          try { lanUdpSocket && lanUdpSocket.close(); } catch {}
           app.quit();
         }
       }
@@ -543,5 +670,6 @@ function createTray() {
 
 app.on('before-quit', () => {
   isQuitting = true;
-  closeActiveToast();
+  try { lanHttpServer && lanHttpServer.close(); } catch {}
+  try { lanUdpSocket && lanUdpSocket.close(); } catch {}
 });
