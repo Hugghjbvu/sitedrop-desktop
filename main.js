@@ -5,6 +5,11 @@ const http = require('http');
 const dgram = require('dgram');
 const os = require('os');
 
+let autoUpdater = null;
+try {
+  ({ autoUpdater } = require('electron-updater'));
+} catch {}
+
 const APP_URL = 'https://hugghjbvu.github.io/sitedrop-office/#office';
 const APP_ID = 'com.sitedrop.office';
 const LAN_HTTP_PORT = 4545;
@@ -316,6 +321,22 @@ function showFloatingToast(title, body) {
   } catch (e) {}
 }
 
+function setupAutoUpdater() {
+  if (!autoUpdater || !app.isPackaged) return;
+  try {
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.on('update-downloaded', (info) => {
+      const ver = info && info.version ? `v${info.version}` : 'New update';
+      showFloatingToast('Site Drop Update', `${ver} ready — will install automatically when you quit.`);
+    });
+    autoUpdater.on('error', () => {});
+    setTimeout(() => {
+      autoUpdater.checkForUpdates().catch(() => {});
+    }, 8000);
+  } catch {}
+}
+
 function startFastLanServers() {
   try {
     lanHttpServer = http.createServer((req, res) => {
@@ -553,6 +574,21 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
+  ipcMain.handle('sitedrop:show-in-folder', async (_, filePath) => {
+    const cfg = loadConfig();
+    try {
+      if (typeof filePath === 'string' && filePath.trim() && fs.existsSync(filePath)) {
+        shell.showItemInFolder(path.resolve(filePath));
+        return { ok: true };
+      }
+      fs.mkdirSync(cfg.folderPath, { recursive: true });
+      await shell.openPath(cfg.folderPath);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
+
   ipcMain.handle('sitedrop:save-file', async (_, payload) => {
     try {
       const cfg = loadConfig();
@@ -628,6 +664,7 @@ if (!gotTheLock) {
     startFastLanServers();
     createWindow();
     createTray();
+    setupAutoUpdater();
   });
 }
 
