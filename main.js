@@ -32,20 +32,16 @@ function getConfigPath() {
   return path.join(app.getPath('userData'), 'sitedrop-config.json');
 }
 
-function getDefaultFolder() {
-  return path.join(app.getPath('downloads'), 'SiteDrop');
-}
-
 function loadConfig() {
-  const fallback = { enabled: true, folderPath: getDefaultFolder(), pcName: os.hostname() };
+  const fallback = { enabled: false, folderPath: '', pcName: os.hostname() };
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
+    const folderPath = typeof parsed.folderPath === 'string' ? parsed.folderPath.trim() : '';
+    const enabled = Boolean(parsed.enabled) && Boolean(folderPath);
     return {
-      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
-      folderPath: typeof parsed.folderPath === 'string' && parsed.folderPath.trim()
-        ? parsed.folderPath.trim()
-        : fallback.folderPath,
+      enabled,
+      folderPath,
       pcName: typeof parsed.pcName === 'string' && parsed.pcName.trim()
         ? parsed.pcName.trim()
         : fallback.pcName
@@ -114,6 +110,8 @@ function inferMimeFromFileName(fileName) {
     '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     '.xls': 'application/vnd.ms-excel',
     '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.ppt': 'application/vnd.ms-powerpoint',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     '.csv': 'text/csv',
     '.txt': 'text/plain',
     '.zip': 'application/zip'
@@ -370,10 +368,12 @@ function startFastLanServers() {
         const isLocal = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
         const reqPath = parsedUrl.searchParams.get('path') || '';
         const cfg = loadConfig();
-        const baseResolved = path.resolve(cfg.folderPath);
+        const fallbackBase = path.resolve(path.join(app.getPath('downloads'), 'SiteDrop'));
+        const allowedBases = cfg.folderPath ? [path.resolve(cfg.folderPath), fallbackBase] : [fallbackBase];
         const fileResolved = path.resolve(reqPath);
+        const insideAllowed = allowedBases.some((b) => fileResolved.startsWith(b));
 
-        if (!isLocal || !reqPath || !fileResolved.startsWith(baseResolved) || !fs.existsSync(fileResolved)) {
+        if (!isLocal || !reqPath || !insideAllowed || !fs.existsSync(fileResolved)) {
           res.writeHead(404);
           res.end('Not found');
           return;
@@ -433,9 +433,10 @@ function startFastLanServers() {
           `lan_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
         const cfg = loadConfig();
+        const baseDir = cfg.folderPath || path.join(app.getPath('downloads'), 'SiteDrop');
         const folderName = sanitizeWinName(`${senderName} - ${senderRole}`, 'General');
         const safeFile = sanitizeWinName(fileName, 'file');
-        const targetDir = path.join(cfg.folderPath, folderName);
+        const targetDir = path.join(baseDir, folderName);
         fs.mkdirSync(targetDir, { recursive: true });
         const finalPath = getUniqueFilePath(targetDir, safeFile);
 
@@ -544,7 +545,9 @@ function registerIpcHandlers() {
 
   ipcMain.handle('sitedrop:get-autosave', () => {
     const cfg = loadConfig();
-    try { fs.mkdirSync(cfg.folderPath, { recursive: true }); } catch {}
+    if (cfg.folderPath) {
+      try { fs.mkdirSync(cfg.folderPath, { recursive: true }); } catch {}
+    }
     return cfg;
   });
 
@@ -552,7 +555,7 @@ function registerIpcHandlers() {
     const cfg = loadConfig();
     const result = await dialog.showOpenDialog(mainWindow, {
       title: 'Choose Site Drop Auto-Save Folder',
-      defaultPath: cfg.folderPath,
+      defaultPath: cfg.folderPath || app.getPath('desktop'),
       properties: ['openDirectory', 'createDirectory']
     });
     if (result.canceled || !result.filePaths || !result.filePaths[0]) {
@@ -564,11 +567,17 @@ function registerIpcHandlers() {
 
   ipcMain.handle('sitedrop:toggle-autosave', (_, enabled) => {
     const cfg = loadConfig();
+    if (!cfg.folderPath) {
+      return { ...cfg, enabled: false };
+    }
     return saveConfig({ ...cfg, enabled: Boolean(enabled) });
   });
 
   ipcMain.handle('sitedrop:open-autosave-folder', async () => {
     const cfg = loadConfig();
+    if (!cfg.folderPath) {
+      return { ok: false };
+    }
     try { fs.mkdirSync(cfg.folderPath, { recursive: true }); } catch {}
     await shell.openPath(cfg.folderPath);
     return { ok: true };
@@ -581,6 +590,7 @@ function registerIpcHandlers() {
         shell.showItemInFolder(path.resolve(filePath));
         return { ok: true };
       }
+      if (!cfg.folderPath) return { ok: false };
       fs.mkdirSync(cfg.folderPath, { recursive: true });
       await shell.openPath(cfg.folderPath);
       return { ok: true };
@@ -615,7 +625,9 @@ function registerIpcHandlers() {
 
       const finalPath = getUniqueFilePath(targetDir, safeFile);
       await fs.promises.writeFile(finalPath, buffer);
-      return { ok: true, savedPath: finalPath };
+      const mime = inferMimeFromFileName(safeFile);
+      const localFileUrl = `http://127.0.0.1:${LAN_HTTP_PORT}/file?path=${encodeURIComponent(finalPath)}&mime=${encodeURIComponent(mime)}`;
+      return { ok: true, savedPath: finalPath, fileUrl: localFileUrl };
     } catch (err) {
       return { ok: false, reason: err && err.message ? err.message : 'write-failed' };
     }
@@ -764,8 +776,13 @@ function createTray() {
         label: 'Open Auto-Save Folder',
         click: () => {
           const cfg = loadConfig();
-          try { fs.mkdirSync(cfg.folderPath, { recursive: true }); } catch {}
-          shell.openPath(cfg.folderPath);
+          if (cfg.folderPath) {
+            try { fs.mkdirSync(cfg.folderPath, { recursive: true }); } catch {}
+            shell.openPath(cfg.folderPath);
+          } else if (mainWindow) {
+            mainWindow.show();
+            mainWindow.focus();
+          }
         }
       },
       {
