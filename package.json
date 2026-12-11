@@ -1,6 +1,6 @@
 {
-  "name": "sitedrop-office",
-  "version": "1.2.0",
+  "name": "sitedrop-desktop",
+  "version": "1.2.1",
   "description": "Site Drop - Construction Office File Desk",
   "main": "main.js",
   "scripts": {
