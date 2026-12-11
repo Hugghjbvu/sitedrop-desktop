@@ -1,26 +1,38 @@
 {
-  "name": "sitedrop-desktop",
-  "version": "1.0.0",
+  "name": "sitedrop-office",
+  "version": "1.2.0",
   "description": "Site Drop - Construction Office File Desk",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder --win nsis"
+    "dist": "electron-builder --win --publish never"
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
   },
   "devDependencies": {
-    "electron": "^32.2.5",
+    "electron": "^33.2.0",
     "electron-builder": "^25.1.8"
   },
   "build": {
     "appId": "com.sitedrop.office",
     "productName": "Site Drop",
+    "artifactName": "SiteDrop-Setup.exe",
     "directories": {
       "output": "dist"
     },
     "files": [
       "main.js",
       "preload.js",
-      "icon.png"
+      "icon.png",
+      "package.json"
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Hugghjbvu",
+        "repo": "sitedrop-desktop"
+      }
     ],
     "win": {
       "target": [
@@ -34,12 +46,10 @@
       "icon": "icon.png"
     },
     "nsis": {
-      "oneClick": true,
-      "perMachine": false,
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "Site Drop",
-      "artifactName": "SiteDrop-Setup.exe"
+      "createStartMenuShortcut": true
     }
   }
 }
