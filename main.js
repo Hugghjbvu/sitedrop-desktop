@@ -27,6 +27,8 @@ let toastTimer = null;
 let activePcName = os.hostname();
 let lanHttpServer = null;
 let lanUdpSocket = null;
+let lanScannerTimer = null;
+const discoveredLanPeers = new Map();
 
 function getConfigPath() {
   return path.join(app.getPath('userData'), 'sitedrop-config.json');
@@ -78,6 +80,24 @@ function getLocalLanIp() {
   return preferred || candidates[0] || '';
 }
 
+function getBroadcastAddresses() {
+  const ifaces = os.networkInterfaces();
+  const addrs = new Set(['255.255.255.255']);
+  for (const name of Object.keys(ifaces)) {
+    for (const iface of ifaces[name] || []) {
+      if (iface.family === 'IPv4' && !iface.internal && iface.address && iface.netmask) {
+        const ipParts = iface.address.split('.').map(Number);
+        const maskParts = iface.netmask.split('.').map(Number);
+        if (ipParts.length === 4 && maskParts.length === 4) {
+          const bcast = ipParts.map((p, i) => (p | (~maskParts[i] & 255))).join('.');
+          addrs.add(bcast);
+        }
+      }
+    }
+  }
+  return Array.from(addrs);
+}
+
 function safeDecode(val) {
   if (!val) return '';
   const str = String(val).trim();
@@ -125,6 +145,12 @@ function sanitizeWinName(name, fallback) {
     .replace(/\.+$/g, '')
     .trim();
   return cleaned || fallback;
+}
+
+function buildPcFolderName(fromPc) {
+  const clean = sanitizeWinName(fromPc, 'Office');
+  if (/\bpc$/i.test(clean)) return clean;
+  return `${clean} PC`;
 }
 
 function getUniqueFilePath(dir, fileName) {
@@ -316,7 +342,7 @@ function showFloatingToast(title, body) {
     toastTimer = setTimeout(() => {
       closeActiveToast();
     }, durationMs);
-  } catch (e) {}
+  } catch {}
 }
 
 function setupAutoUpdater() {
@@ -333,6 +359,105 @@ function setupAutoUpdater() {
       autoUpdater.checkForUpdates().catch(() => {});
     }, 8000);
   } catch {}
+}
+
+function scanLanPeersOnce() {
+  try {
+    const myIps = new Set(getAllLocalLanIps());
+    const client = dgram.createSocket('udp4');
+    const payload = Buffer.from('SITEDROP_DISCOVER');
+    const targets = getBroadcastAddresses();
+
+    client.on('message', (msg, rinfo) => {
+      try {
+        const parsed = JSON.parse(msg.toString('utf8').trim());
+        const ip = (parsed.ip && String(parsed.ip).trim()) || rinfo.address;
+        const pcName = parsed.pcName ? String(parsed.pcName).trim() : '';
+        const port = Number(parsed.port) || LAN_HTTP_PORT;
+        if (!ip || !pcName || myIps.has(ip)) return;
+        discoveredLanPeers.set(ip, {
+          pcName,
+          ip,
+          port,
+          url: `http://${ip}:${port}`,
+          lastSeen: Date.now()
+        });
+      } catch {}
+    });
+
+    client.on('error', () => {
+      try { client.close(); } catch {}
+    });
+
+    client.bind(0, () => {
+      try {
+        client.setBroadcast(true);
+        for (const t of targets) {
+          client.send(payload, 0, payload.length, LAN_UDP_PORT, t);
+        }
+      } catch {}
+      setTimeout(() => {
+        try { client.close(); } catch {}
+      }, 900);
+    });
+
+    const cutoff = Date.now() - 30000;
+    for (const [ip, peer] of discoveredLanPeers.entries()) {
+      if (peer.lastSeen < cutoff) discoveredLanPeers.delete(ip);
+    }
+  } catch {}
+}
+
+function startLanPeerScanner() {
+  scanLanPeersOnce();
+  lanScannerTimer = setInterval(scanLanPeersOnce, 8000);
+}
+
+function pingLanEndpoint(ip, port) {
+  return new Promise((resolve) => {
+    try {
+      const safePort = Number(port) || LAN_HTTP_PORT;
+      const req = http.get(
+        { hostname: String(ip || '').trim(), port: safePort, path: '/ping', timeout: 700 },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode >= 200 && res.statusCode < 300);
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(false);
+      });
+      req.on('error', () => resolve(false));
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(JSON.parse(text || '{}'));
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on('error', reject);
+  });
 }
 
 function startFastLanServers() {
@@ -381,6 +506,135 @@ function startFastLanServers() {
         const mime = parsedUrl.searchParams.get('mime') || inferMimeFromFileName(fileResolved);
         res.writeHead(200, { 'Content-Type': mime });
         fs.createReadStream(fileResolved).pipe(res);
+        return;
+      }
+
+      if (req.method === 'POST' && parsedUrl.pathname === '/pc-message') {
+        readJsonBody(req)
+          .then((body) => {
+            const fromPc = String(body.fromPc || 'Office PC').trim();
+            const toPc = String(body.toPc || activePcName).trim();
+            const note = String(body.note || '').trim();
+            const messageId = String(body.messageId || `lan_pc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+            const voiceNoteData = typeof body.voiceNoteData === 'string' ? body.voiceNoteData : '';
+            const voiceNoteMimeType = typeof body.voiceNoteMimeType === 'string' ? body.voiceNoteMimeType : '';
+            const voiceNoteDurationSec = typeof body.voiceNoteDurationSec === 'number' ? body.voiceNoteDurationSec : 0;
+
+            showFloatingToast(`${fromPc} (Office PC)`, voiceNoteData ? 'Voice note' : (note || 'New message'));
+
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('sitedrop:lan-pc-message-received', {
+                messageId,
+                fromPc,
+                toPc,
+                note,
+                fileName: voiceNoteData ? 'Voice_Note.webm' : 'PC_Message.txt',
+                mimeType: voiceNoteData ? (voiceNoteMimeType || 'audio/webm') : 'text/plain',
+                fileSize: 0,
+                voiceNoteData: voiceNoteData || undefined,
+                voiceNoteMimeType: voiceNoteMimeType || undefined,
+                voiceNoteDurationSec: voiceNoteDurationSec || undefined,
+                transferMode: 'wifi'
+              });
+            }
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, messageId }));
+          })
+          .catch(() => {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false }));
+          });
+        return;
+      }
+
+      if (req.method === 'POST' && parsedUrl.pathname === '/pc-upload') {
+        const h = req.headers || {};
+        const fromPc =
+          safeDecode(parsedUrl.searchParams.get('fromPc')) ||
+          safeDecode(h['x-from-pc']) ||
+          'Office PC';
+        const toPc =
+          safeDecode(parsedUrl.searchParams.get('toPc')) ||
+          safeDecode(h['x-to-pc']) ||
+          activePcName;
+        const fileName =
+          safeDecode(parsedUrl.searchParams.get('fileName')) ||
+          safeDecode(h['x-file-name']) ||
+          'file';
+        const rawMime =
+          safeDecode(parsedUrl.searchParams.get('mimeType')) ||
+          safeDecode(h['x-mime-type']) ||
+          safeDecode(h['content-type']) ||
+          '';
+        const mimeType =
+          rawMime && rawMime !== 'application/octet-stream'
+            ? rawMime.split(';')[0].trim()
+            : inferMimeFromFileName(fileName);
+        const note =
+          safeDecode(parsedUrl.searchParams.get('note')) ||
+          safeDecode(h['x-note']) ||
+          '';
+        const messageId =
+          safeDecode(parsedUrl.searchParams.get('messageId')) ||
+          safeDecode(h['x-message-id']) ||
+          `lan_pc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+        const cfg = loadConfig();
+        const baseDir = cfg.folderPath || path.join(app.getPath('downloads'), 'SiteDrop');
+        const pcFolderName = buildPcFolderName(fromPc);
+        const safeFile = sanitizeWinName(fileName, 'file');
+        const targetDir = path.join(baseDir, pcFolderName);
+        fs.mkdirSync(targetDir, { recursive: true });
+        const finalPath = getUniqueFilePath(targetDir, safeFile);
+
+        const out = fs.createWriteStream(finalPath);
+        let bytesReceived = 0;
+        let aborted = false;
+
+        req.on('data', (chunk) => {
+          bytesReceived += chunk.length;
+        });
+
+        req.on('aborted', () => {
+          aborted = true;
+          out.destroy();
+          fs.unlink(finalPath, () => {});
+        });
+
+        req.pipe(out);
+
+        out.on('finish', () => {
+          if (aborted) return;
+          showFloatingToast(`${fromPc} (Office PC)`, fileName);
+
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            const localFileUrl = `http://127.0.0.1:${LAN_HTTP_PORT}/file?path=${encodeURIComponent(finalPath)}&mime=${encodeURIComponent(mimeType)}`;
+            mainWindow.webContents.send('sitedrop:lan-pc-message-received', {
+              messageId,
+              fromPc,
+              toPc,
+              fileName,
+              mimeType,
+              fileSize: bytesReceived,
+              note,
+              savedPath: finalPath,
+              fileUrl: localFileUrl,
+              transferMode: 'wifi'
+            });
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, messageId, fileSize: bytesReceived, pcName: activePcName }));
+        });
+
+        out.on('error', () => {
+          fs.unlink(finalPath, () => {});
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false }));
+          }
+        });
         return;
       }
 
@@ -543,6 +797,154 @@ function registerIpcHandlers() {
     };
   });
 
+  ipcMain.handle('sitedrop:discover-lan-pcs', () => {
+    return Array.from(discoveredLanPeers.values()).map(({ pcName, ip, port, url }) => ({
+      pcName,
+      ip,
+      port,
+      url
+    }));
+  });
+
+  ipcMain.handle('sitedrop:ping-lan-pc', async (_, params) => {
+    if (!params || !params.ip) return false;
+    return pingLanEndpoint(params.ip, params.port || LAN_HTTP_PORT);
+  });
+
+  ipcMain.handle('sitedrop:send-pc-lan-message', async (_, payload) => {
+    return new Promise((resolve) => {
+      try {
+        const ip = String((payload && payload.ip) || '').trim();
+        const port = Number((payload && payload.port) || LAN_HTTP_PORT);
+        if (!ip) return resolve({ ok: false, reason: 'no-ip' });
+
+        const bodyStr = JSON.stringify({
+          messageId: payload.messageId || `lan_pc_${Date.now()}`,
+          fromPc: payload.fromPc || activePcName,
+          toPc: payload.toPc || '',
+          note: payload.note || '',
+          voiceNoteData: payload.voiceNoteData || '',
+          voiceNoteMimeType: payload.voiceNoteMimeType || '',
+          voiceNoteDurationSec: payload.voiceNoteDurationSec || 0
+        });
+        const bodyBuf = Buffer.from(bodyStr, 'utf8');
+
+        const req = http.request(
+          {
+            hostname: ip,
+            port,
+            path: '/pc-message',
+            method: 'POST',
+            timeout: 5000,
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': bodyBuf.length
+            }
+          },
+          (res) => {
+            res.resume();
+            resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, messageId: payload.messageId });
+          }
+        );
+
+        req.on('timeout', () => {
+          req.destroy();
+          resolve({ ok: false, reason: 'timeout' });
+        });
+        req.on('error', (err) => resolve({ ok: false, reason: err.message }));
+        req.write(bodyBuf);
+        req.end();
+      } catch (err) {
+        resolve({ ok: false, reason: err && err.message ? err.message : 'failed' });
+      }
+    });
+  });
+
+  ipcMain.handle('sitedrop:send-pc-lan-file', async (_, payload) => {
+    return new Promise((resolve) => {
+      try {
+        const ip = String((payload && payload.ip) || '').trim();
+        const port = Number((payload && payload.port) || LAN_HTTP_PORT);
+        const fileName = String((payload && payload.fileName) || 'file');
+        const mimeType = String((payload && payload.mimeType) || inferMimeFromFileName(fileName));
+        const fromPc = String((payload && payload.fromPc) || activePcName);
+        const toPc = String((payload && payload.toPc) || '');
+        const note = String((payload && payload.note) || '');
+        const messageId = String((payload && payload.messageId) || `lan_pc_${Date.now()}`);
+        const filePath = payload && typeof payload.filePath === 'string' ? payload.filePath.trim() : '';
+
+        if (!ip) return resolve({ ok: false, reason: 'no-ip' });
+
+        const hasDiskFile = Boolean(filePath && fs.existsSync(filePath));
+        const memBuffer = !hasDiskFile && payload && payload.bytes ? Buffer.from(payload.bytes) : null;
+        if (!hasDiskFile && !memBuffer) {
+          return resolve({ ok: false, reason: 'no-file-data' });
+        }
+
+        const totalBytes = hasDiskFile ? fs.statSync(filePath).size : memBuffer.length;
+        const qs = new URLSearchParams({
+          fromPc,
+          toPc,
+          fileName,
+          mimeType,
+          note,
+          messageId
+        }).toString();
+
+        const req = http.request(
+          {
+            hostname: ip,
+            port,
+            path: `/pc-upload?${qs}`,
+            method: 'POST',
+            headers: {
+              'Content-Type': mimeType,
+              'Content-Length': totalBytes
+            }
+          },
+          (res) => {
+            res.resume();
+            const ok = res.statusCode >= 200 && res.statusCode < 300;
+            if (ok && mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('sitedrop:lan-pc-upload-progress', { messageId, percent: 100 });
+            }
+            resolve({ ok, messageId, fileSize: totalBytes });
+          }
+        );
+
+        req.setTimeout(0);
+        req.on('error', (err) => resolve({ ok: false, reason: err.message }));
+
+        if (hasDiskFile) {
+          const stream = fs.createReadStream(filePath, { highWaterMark: 262144 });
+          let sent = 0;
+          let lastEmit = 0;
+          stream.on('data', (chunk) => {
+            sent += chunk.length;
+            const now = Date.now();
+            if (now - lastEmit >= 200 || sent >= totalBytes) {
+              lastEmit = now;
+              const pct = totalBytes > 0 ? Math.min(99, Math.round((sent / totalBytes) * 100)) : 0;
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('sitedrop:lan-pc-upload-progress', { messageId, percent: pct });
+              }
+            }
+          });
+          stream.on('error', (err) => {
+            req.destroy();
+            resolve({ ok: false, reason: err.message });
+          });
+          stream.pipe(req);
+        } else {
+          req.write(memBuffer);
+          req.end();
+        }
+      } catch (err) {
+        resolve({ ok: false, reason: err && err.message ? err.message : 'failed' });
+      }
+    });
+  });
+
   ipcMain.handle('sitedrop:get-autosave', () => {
     const cfg = loadConfig();
     if (cfg.folderPath) {
@@ -674,6 +1076,7 @@ if (!gotTheLock) {
 
     registerIpcHandlers();
     startFastLanServers();
+    startLanPeerScanner();
     createWindow();
     createTray();
     setupAutoUpdater();
@@ -812,6 +1215,7 @@ function createTray() {
         click: () => {
           isQuitting = true;
           closeActiveToast();
+          if (lanScannerTimer) clearInterval(lanScannerTimer);
           try { lanHttpServer && lanHttpServer.close(); } catch {}
           try { lanUdpSocket && lanUdpSocket.close(); } catch {}
           app.quit();
@@ -835,6 +1239,7 @@ function createTray() {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (lanScannerTimer) clearInterval(lanScannerTimer);
   try { lanHttpServer && lanHttpServer.close(); } catch {}
   try { lanUdpSocket && lanUdpSocket.close(); } catch {}
 });
