@@ -362,20 +362,54 @@ function showFloatingToast(title, body) {
   } catch {}
 }
 
+let updateReady = false;
+let updateBusy = false;
+let updateManual = false;
+let refreshUpdateMenu = () => {};
+
+function checkForDesktopUpdate(manual = false) {
+  if (!autoUpdater || !app.isPackaged || isQuitting || updateBusy || updateReady) return;
+  updateBusy = true;
+  updateManual = manual;
+  refreshUpdateMenu();
+  Promise.resolve().then(() => autoUpdater.checkForUpdates()).catch(updateFailed);
+}
+
+function updateFailed(error) {
+  if (updateReady) return;
+  console.warn('Site Drop update failed', error?.code || 'check or download');
+  if (updateManual) showFloatingToast('Site Drop Update', 'Could not update. Check your connection and try again.');
+  updateManual = updateBusy = false;
+  refreshUpdateMenu();
+}
+
 function setupAutoUpdater() {
   if (!autoUpdater || !app.isPackaged) return;
-  try {
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.on('update-downloaded', (info) => {
-      const ver = info && info.version ? `v${info.version}` : 'New update';
-      showFloatingToast('Site Drop Update', `${ver} ready — will install automatically when you quit.`);
-    });
-    autoUpdater.on('error', () => {});
-    setTimeout(() => {
-      autoUpdater.checkForUpdates().catch(() => {});
-    }, 8000);
-  } catch {}
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.allowDowngrade = false;
+  autoUpdater.on('update-available', info => {
+    if (updateManual) showFloatingToast('Site Drop Update', 'Downloading version ' + info.version);
+  });
+  autoUpdater.on('update-not-available', () => {
+    if (updateManual) showFloatingToast('Site Drop Update', 'You have the latest version.');
+    updateManual = updateBusy = false;
+    refreshUpdateMenu();
+  });
+  autoUpdater.on('update-downloaded', info => {
+    updateReady = true;
+    updateManual = updateBusy = false;
+    refreshUpdateMenu();
+    showFloatingToast('Site Drop Update', 'Version ' + info.version + ' ready. Quit Site Drop from the tray to install.');
+  });
+  autoUpdater.on('error', updateFailed);
+  autoUpdater.on('update-cancelled', () => updateFailed());
+  const startup = setTimeout(() => checkForDesktopUpdate(), 8000);
+  const interval = setInterval(() => checkForDesktopUpdate(), 6 * 60 * 60 * 1000);
+  app.once('before-quit', () => {
+    clearTimeout(startup);
+    clearInterval(interval);
+  });
 }
 
 function scanLanPeersOnce() {
@@ -1224,6 +1258,20 @@ function createTray() {
         }
       },
       {
+        label: updateReady ? 'Restart and Install Update' :
+          updateBusy ? 'Checking or downloading update…' : 'Check for Updates (v' + app.getVersion() + ')',
+        enabled: !!autoUpdater && app.isPackaged && !updateBusy,
+        click: async () => {
+          if (!updateReady) return checkForDesktopUpdate(true);
+          const { response } = await dialog.showMessageBox({
+            type: 'question', title: 'Site Drop Update',
+            message: 'Finish any transfers before restarting Site Drop.',
+            buttons: ['Restart and Install', 'Later'], defaultId: 1, cancelId: 1
+          });
+          if (response === 0 && !isQuitting) autoUpdater.quitAndInstall(true, true);
+        }
+      },
+      {
         label: 'Test Notification',
         click: () => {
           showFloatingToast('Subhan Ali (Office Staff)', 'Print — Site_Report.pdf (2.4 MB)');
@@ -1259,7 +1307,10 @@ function createTray() {
     ]);
   };
 
-  tray.setContextMenu(buildMenu());
+  refreshUpdateMenu = () => {
+    if (!isQuitting && tray && !tray.isDestroyed()) tray.setContextMenu(buildMenu());
+  };
+  refreshUpdateMenu();
   tray.on('click', () => {
     if (mainWindow) {
       if (mainWindow.isVisible()) {

@@ -21,7 +21,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Prepare SiteDrop Icon
         shell: powershell
@@ -61,6 +61,10 @@ jobs:
           $g.Dispose()
           $bmp.Dispose()
 
+      - name: Assign monotonically increasing build version
+        shell: bash
+        run: npm version "1.4.$GITHUB_RUN_NUMBER" --no-git-tag-version --ignore-scripts
+
       - name: Install dependencies
         run: npm install
 
@@ -69,15 +73,41 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npx electron-builder --win nsis --publish never
 
+      - name: Generate and verify Windows updater feed
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const assert = require('node:assert/strict');
+          const version = require('./package.json').version;
+          const config = fs.readFileSync('dist/win-unpacked/resources/app-update.yml','utf8');
+          for (const part of ['github', 'Hugghjbvu', 'sitedrop-desktop']) assert(config.includes(part));
+          const url = 'SiteDrop-Setup.exe';
+          const data = fs.readFileSync('dist/' + url);
+          assert.equal(data.toString('ascii', 0, 2), 'MZ');
+          assert(fs.statSync('dist/' + url + '.blockmap').size > 0);
+          const sha512 = crypto.createHash('sha512').update(data).digest('base64');
+          const manifest = { version, files: [{ url, sha512, size: data.length }], path: url, sha512,
+            releaseDate: new Date().toISOString() };
+          // JSON is a YAML subset understood by electron-updater's YAML parser.
+          fs.writeFileSync('dist/latest.yml', JSON.stringify(manifest, null, 2));
+          assert.equal(version, '1.4.' + process.env.GITHUB_RUN_NUMBER);
+          NODE
+
       - name: Save installer for validation
         uses: actions/upload-artifact@v4
         with:
           name: sitedrop-desktop
-          path: dist/SiteDrop-Setup.exe
+          path: |
+            dist/SiteDrop-Setup.exe
+            dist/SiteDrop-Setup.exe.blockmap
+            dist/latest.yml
           if-no-files-found: error
           retention-days: 7
 
   release:
+    concurrency: sitedrop-desktop-publish
     needs: build-windows
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -88,12 +118,32 @@ jobs:
         with:
           name: sitedrop-desktop
 
-      - name: Publish Fast Direct EXE Download
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Site Drop Desktop
-          files: SiteDrop-Setup.exe
-          make_latest: true
+      - name: Verify and publish versioned installer and update metadata
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="1.4.$GITHUB_RUN_NUMBER"
+          tag="v$version"
+          test "$(jq -r .version latest.yml)" = "$version"
+          test "$(jq -r '.files[0].url' latest.yml)" = SiteDrop-Setup.exe
+          test "$(openssl dgst -sha512 -binary SiteDrop-Setup.exe | openssl base64 -A)" = "$(jq -r '.files[0].sha512' latest.yml)"
+          test -s SiteDrop-Setup.exe.blockmap
+          current="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"
+          if [[ "$current" == v* && "$(printf '%s\n' "$current" "$tag" | sort -V | tail -1)" != "$tag" ]]; then
+            echo "A newer version already exists"; exit 1
+          fi
+          files=(SiteDrop-Setup.exe SiteDrop-Setup.exe.blockmap latest.yml)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --draft --target "$GITHUB_SHA" --title "Site Drop Desktop $version" --notes "Windows x64 installer with automatic updates. Use the tray menu to check or restart."
+          fi
+          gh release download "$tag" --dir verified
+          for file in "${files[@]}"; do cmp "$file" "verified/$file"; done
+          gh release edit "$tag" --draft=false --latest
+          gh release view "$tag" --json url,assets --jq '.url, .assets[].name'
+          # Keep the historic fixed-tag installer link usable for existing users.
+          gh release upload latest SiteDrop-Setup.exe --clobber
