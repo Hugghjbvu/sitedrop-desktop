@@ -2,6 +2,7 @@ const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell, screen, ipc
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const { pipeline } = require('stream/promises');
 const dgram = require('dgram');
 const os = require('os');
 
@@ -108,7 +109,17 @@ function safeDecode(val) {
   }
 }
 
+function installerMime(fileName) {
+  switch (path.extname(String(fileName || '').trim()).toLowerCase()) {
+    case '.apk': return 'application/vnd.android.package-archive';
+    case '.exe': return 'application/vnd.microsoft.portable-executable';
+    default: return '';
+  }
+}
+
 function inferMimeFromFileName(fileName) {
+  const installer = installerMime(fileName);
+  if (installer) return installer;
   const ext = path.extname(String(fileName || '')).toLowerCase();
   const map = {
     '.jpg': 'image/jpeg',
@@ -153,18 +164,6 @@ function buildPcFolderName(fromPc) {
   return `${clean} PC`;
 }
 
-function getUniqueFilePath(dir, fileName) {
-  const ext = path.extname(fileName);
-  const base = path.basename(fileName, ext);
-  let candidate = path.join(dir, fileName);
-  let count = 1;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${base} (${count})${ext}`);
-    count += 1;
-  }
-  return candidate;
-}
-
 function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -183,6 +182,24 @@ function closeActiveToast() {
     activeToast.close();
   }
   activeToast = null;
+}
+
+// One window per burst, including notifications forwarded by the web app.
+let pendingToast = null;
+function queueTransferToast(title, body) {
+  if (pendingToast) {
+    pendingToast.count++;
+    if (/urgent/i.test(title)) pendingToast.urgent = true;
+    return;
+  }
+  pendingToast = { count: 1, urgent: /urgent/i.test(title) };
+  setTimeout(() => {
+    const { count, urgent } = pendingToast;
+    pendingToast = null;
+    if (isQuitting) return;
+    if (count === 1) showFloatingToast(title, body);
+    else showFloatingToast(urgent ? 'URGENT · Site Drop' : 'Site Drop', `${count} new notifications`);
+  }, 600);
 }
 
 function showFloatingToast(title, body) {
@@ -460,9 +477,43 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
   });
 }
 
+// Reserve names atomically even when concurrent senders use the same filename.
+function receiveLanFile(req, targetDir, name) {
+  return saveStream(req, targetDir, name, req.headers['content-length']);
+}
+
+async function saveStream(source, targetDir, name, expected) {
+  await fs.promises.mkdir(targetDir, { recursive: true });
+  const ext = path.extname(name);
+  const stem = path.basename(name, ext);
+  for (let i = 0; ; i++) {
+    const finalPath = path.join(targetDir, i ? `${stem} (${i})${ext}` : name);
+    let handle;
+    try {
+      handle = await fs.promises.open(finalPath, 'wx');
+    } catch (err) {
+      if (err.code === 'EEXIST') continue;
+      throw err;
+    }
+    try {
+      const out = handle.createWriteStream({ highWaterMark: 256 * 1024 });
+      await pipeline(source, out);
+      if (source.complete === false || !out.bytesWritten ||
+          (expected != null && Number(expected) !== out.bytesWritten)) {
+        throw new Error('Empty or incomplete transfer');
+      }
+      return { finalPath, bytesReceived: out.bytesWritten };
+    } catch (err) {
+      await handle.close().catch(() => {});
+      await fs.promises.unlink(finalPath).catch(() => {});
+      throw err;
+    }
+  }
+}
+
 function startFastLanServers() {
   try {
-    lanHttpServer = http.createServer((req, res) => {
+    const handleRequest = async (req, res) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', '*');
@@ -474,7 +525,13 @@ function startFastLanServers() {
         return;
       }
 
-      const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${LAN_HTTP_PORT}`);
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${LAN_HTTP_PORT}`);
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
 
       if (req.method === 'GET' && parsedUrl.pathname === '/ping') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -496,16 +553,27 @@ function startFastLanServers() {
         const fallbackBase = path.resolve(path.join(app.getPath('downloads'), 'SiteDrop'));
         const allowedBases = cfg.folderPath ? [path.resolve(cfg.folderPath), fallbackBase] : [fallbackBase];
         const fileResolved = path.resolve(reqPath);
-        const insideAllowed = allowedBases.some((b) => fileResolved.startsWith(b));
+        const insideAllowed = allowedBases.some((base) => {
+          const relative = path.relative(base, fileResolved);
+          return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+        });
 
         if (!isLocal || !reqPath || !insideAllowed || !fs.existsSync(fileResolved)) {
           res.writeHead(404);
           res.end('Not found');
           return;
         }
-        const mime = parsedUrl.searchParams.get('mime') || inferMimeFromFileName(fileResolved);
-        res.writeHead(200, { 'Content-Type': mime });
-        fs.createReadStream(fileResolved).pipe(res);
+        if (installerMime(fileResolved)) {
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(path.basename(fileResolved)).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16)),
+            'X-Content-Type-Options': 'nosniff'
+          });
+        } else {
+          const mime = parsedUrl.searchParams.get('mime') || inferMimeFromFileName(fileResolved);
+          res.writeHead(200, { 'Content-Type': mime });
+        }
+        await pipeline(fs.createReadStream(fileResolved), res).catch(() => res.destroy());
         return;
       }
 
@@ -567,10 +635,10 @@ function startFastLanServers() {
           safeDecode(h['x-mime-type']) ||
           safeDecode(h['content-type']) ||
           '';
-        const mimeType =
-          rawMime && rawMime !== 'application/octet-stream'
+        const mimeType = installerMime(fileName) ||
+          (rawMime && rawMime !== 'application/octet-stream'
             ? rawMime.split(';')[0].trim()
-            : inferMimeFromFileName(fileName);
+            : inferMimeFromFileName(fileName));
         const note =
           safeDecode(parsedUrl.searchParams.get('note')) ||
           safeDecode(h['x-note']) ||
@@ -585,28 +653,12 @@ function startFastLanServers() {
         const pcFolderName = buildPcFolderName(fromPc);
         const safeFile = sanitizeWinName(fileName, 'file');
         const targetDir = path.join(baseDir, pcFolderName);
-        fs.mkdirSync(targetDir, { recursive: true });
-        const finalPath = getUniqueFilePath(targetDir, safeFile);
+        try {
+          const { finalPath, bytesReceived } = await receiveLanFile(req, targetDir, safeFile);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, messageId, fileSize: bytesReceived, pcName: activePcName }));
 
-        const out = fs.createWriteStream(finalPath);
-        let bytesReceived = 0;
-        let aborted = false;
-
-        req.on('data', (chunk) => {
-          bytesReceived += chunk.length;
-        });
-
-        req.on('aborted', () => {
-          aborted = true;
-          out.destroy();
-          fs.unlink(finalPath, () => {});
-        });
-
-        req.pipe(out);
-
-        out.on('finish', () => {
-          if (aborted) return;
-          showFloatingToast(`${fromPc} (Office PC)`, fileName);
+          queueTransferToast(`${fromPc} (Office PC)`, fileName);
 
           if (mainWindow && !mainWindow.isDestroyed()) {
             const localFileUrl = `http://127.0.0.1:${LAN_HTTP_PORT}/file?path=${encodeURIComponent(finalPath)}&mime=${encodeURIComponent(mimeType)}`;
@@ -623,18 +675,13 @@ function startFastLanServers() {
               transferMode: 'wifi'
             });
           }
-
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, messageId, fileSize: bytesReceived, pcName: activePcName }));
-        });
-
-        out.on('error', () => {
-          fs.unlink(finalPath, () => {});
-          if (!res.headersSent) {
+        } catch (err) {
+          console.warn('LAN receive failed', err.code || err.message);
+          if (!res.headersSent && !res.destroyed) {
             res.writeHead(500, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false }));
           }
-        });
+        }
         return;
       }
 
@@ -662,10 +709,10 @@ function startFastLanServers() {
           safeDecode(h['x-file-type']) ||
           safeDecode(h['content-type']) ||
           '';
-        const mimeType =
-          rawMime && rawMime !== 'application/octet-stream'
+        const mimeType = installerMime(fileName) ||
+          (rawMime && rawMime !== 'application/octet-stream'
             ? rawMime.split(';')[0].trim()
-            : inferMimeFromFileName(fileName);
+            : inferMimeFromFileName(fileName));
         const taskTag =
           safeDecode(parsedUrl.searchParams.get('taskTag')) ||
           safeDecode(parsedUrl.searchParams.get('action')) ||
@@ -691,30 +738,14 @@ function startFastLanServers() {
         const folderName = sanitizeWinName(`${senderName} - ${senderRole}`, 'General');
         const safeFile = sanitizeWinName(fileName, 'file');
         const targetDir = path.join(baseDir, folderName);
-        fs.mkdirSync(targetDir, { recursive: true });
-        const finalPath = getUniqueFilePath(targetDir, safeFile);
+        try {
+          const { finalPath, bytesReceived } = await receiveLanFile(req, targetDir, safeFile);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, transferId, fileSize: bytesReceived, pcName: activePcName }));
 
-        const out = fs.createWriteStream(finalPath);
-        let bytesReceived = 0;
-        let aborted = false;
-
-        req.on('data', (chunk) => {
-          bytesReceived += chunk.length;
-        });
-
-        req.on('aborted', () => {
-          aborted = true;
-          out.destroy();
-          fs.unlink(finalPath, () => {});
-        });
-
-        req.pipe(out);
-
-        out.on('finish', () => {
-          if (aborted) return;
           const isUrgent = note.toLowerCase().includes('urgent') || urgentParam === 'true';
           const toastTitle = isUrgent ? `URGENT · ${senderName} (${senderRole})` : `${senderName} (${senderRole})`;
-          showFloatingToast(toastTitle, `${taskTag} — ${fileName}`);
+          queueTransferToast(toastTitle, `${taskTag} — ${fileName}`);
 
           if (mainWindow && !mainWindow.isDestroyed()) {
             const localFileUrl = `http://127.0.0.1:${LAN_HTTP_PORT}/file?path=${encodeURIComponent(finalPath)}&mime=${encodeURIComponent(mimeType)}`;
@@ -732,28 +763,29 @@ function startFastLanServers() {
               fileUrl: localFileUrl
             });
           }
-
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, transferId, fileSize: bytesReceived, pcName: activePcName }));
-        });
-
-        out.on('error', () => {
-          fs.unlink(finalPath, () => {});
-          if (!res.headersSent) {
+        } catch (err) {
+          console.warn('LAN receive failed', err.code || err.message);
+          if (!res.headersSent && !res.destroyed) {
             res.writeHead(500, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false }));
           }
-        });
+        }
         return;
       }
 
       res.writeHead(404);
       res.end('Not found');
+    };
+    lanHttpServer = http.createServer((req, res) => {
+      handleRequest(req, res).catch(() => {
+        if (!res.headersSent) res.writeHead(500).end();
+        else res.destroy();
+      });
     });
 
     lanHttpServer.requestTimeout = 0;
-    lanHttpServer.timeout = 0;
-    lanHttpServer.keepAliveTimeout = 0;
+    lanHttpServer.timeout = 120_000;
+    lanHttpServer.keepAliveTimeout = 15_000;
     lanHttpServer.listen(LAN_HTTP_PORT, '0.0.0.0');
   } catch {}
 
@@ -777,7 +809,7 @@ function startFastLanServers() {
 
 function registerIpcHandlers() {
   ipcMain.on('sitedrop:notify', (_, data) => {
-    showFloatingToast(data && data.title, data && data.body);
+    queueTransferToast(data && data.title, data && data.body);
   });
 
   ipcMain.on('sitedrop:set-pc-name', (_, pcName) => {
@@ -866,7 +898,7 @@ function registerIpcHandlers() {
         const ip = String((payload && payload.ip) || '').trim();
         const port = Number((payload && payload.port) || LAN_HTTP_PORT);
         const fileName = String((payload && payload.fileName) || 'file');
-        const mimeType = String((payload && payload.mimeType) || inferMimeFromFileName(fileName));
+        const mimeType = installerMime(fileName) || String((payload && payload.mimeType) || inferMimeFromFileName(fileName));
         const fromPc = String((payload && payload.fromPc) || activePcName);
         const toPc = String((payload && payload.toPc) || '');
         const note = String((payload && payload.note) || '');
@@ -912,7 +944,7 @@ function registerIpcHandlers() {
           }
         );
 
-        req.setTimeout(0);
+        req.setTimeout(120_000, () => req.destroy(new Error('PC upload stalled')));
         req.on('error', (err) => resolve({ ok: false, reason: err.message }));
 
         if (hasDiskFile) {
@@ -934,6 +966,7 @@ function registerIpcHandlers() {
             req.destroy();
             resolve({ ok: false, reason: err.message });
           });
+          req.once('close', () => stream.destroy());
           stream.pipe(req);
         } else {
           req.write(memBuffer);
@@ -1010,23 +1043,25 @@ function registerIpcHandlers() {
       const safeFolder = sanitizeWinName(payload && payload.folderName, 'General');
       const safeFile = sanitizeWinName(payload && payload.fileName, 'file');
       const targetDir = path.join(cfg.folderPath, safeFolder);
-      fs.mkdirSync(targetDir, { recursive: true });
-
-      let buffer = null;
+      let finalPath;
       if (payload && payload.bytes) {
-        buffer = Buffer.from(payload.bytes);
+        const bytes = Buffer.from(payload.bytes);
+        if (!bytes.length) return { ok: false, reason: 'empty' };
+        ({ finalPath } = await saveStream([bytes], targetDir, safeFile, bytes.length));
       } else if (payload && typeof payload.fileUrl === 'string' && payload.fileUrl.startsWith('https://')) {
         const res = await fetch(payload.fileUrl);
-        if (!res.ok) throw new Error('Download failed');
-        buffer = Buffer.from(await res.arrayBuffer());
-      }
-
-      if (!buffer || buffer.length === 0) {
+        if (!res.ok || !res.body) throw new Error('Download failed');
+        // Fetch decodes compressed responses, whose wire length can differ.
+        const expected = res.headers.has('content-encoding') ? null : res.headers.get('content-length');
+        try {
+          ({ finalPath } = await saveStream(res.body, targetDir, safeFile, expected));
+        } finally {
+          if (!res.body.locked) await res.body.cancel().catch(() => {});
+        }
+      } else {
         return { ok: false, reason: 'empty' };
       }
 
-      const finalPath = getUniqueFilePath(targetDir, safeFile);
-      await fs.promises.writeFile(finalPath, buffer);
       const mime = inferMimeFromFileName(safeFile);
       const localFileUrl = `http://127.0.0.1:${LAN_HTTP_PORT}/file?path=${encodeURIComponent(finalPath)}&mime=${encodeURIComponent(mime)}`;
       return { ok: true, savedPath: finalPath, fileUrl: localFileUrl };

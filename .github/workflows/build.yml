@@ -3,10 +3,12 @@ name: Build SiteDrop Windows EXE
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -67,12 +69,31 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npx electron-builder --win nsis --publish never
 
+      - name: Save installer for validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: sitedrop-desktop
+          path: dist/SiteDrop-Setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build-windows
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sitedrop-desktop
+
       - name: Publish Fast Direct EXE Download
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Site Drop Desktop
-          files: dist/SiteDrop-Setup.exe
+          files: SiteDrop-Setup.exe
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
