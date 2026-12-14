@@ -154,18 +154,6 @@ function buildPcFolderName(fromPc) {
   return `${clean} PC`;
 }
 
-function getUniqueFilePath(dir, fileName) {
-  const ext = path.extname(fileName);
-  const base = path.basename(fileName, ext);
-  let candidate = path.join(dir, fileName);
-  let count = 1;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${base} (${count})${ext}`);
-    count += 1;
-  }
-  return candidate;
-}
-
 function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -480,7 +468,11 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
 }
 
 // Reserve names atomically even when concurrent senders use the same filename.
-async function receiveLanFile(req, targetDir, name) {
+function receiveLanFile(req, targetDir, name) {
+  return saveStream(req, targetDir, name, req.headers['content-length']);
+}
+
+async function saveStream(source, targetDir, name, expected) {
   await fs.promises.mkdir(targetDir, { recursive: true });
   const ext = path.extname(name);
   const stem = path.basename(name, ext);
@@ -495,10 +487,10 @@ async function receiveLanFile(req, targetDir, name) {
     }
     try {
       const out = handle.createWriteStream({ highWaterMark: 256 * 1024 });
-      await pipeline(req, out);
-      const expected = req.headers['content-length'];
-      if (!req.complete || (expected != null && Number(expected) !== out.bytesWritten)) {
-        throw new Error('Incomplete LAN upload');
+      await pipeline(source, out);
+      if (source.complete === false || !out.bytesWritten ||
+          (expected != null && Number(expected) !== out.bytesWritten)) {
+        throw new Error('Empty or incomplete transfer');
       }
       return { finalPath, bytesReceived: out.bytesWritten };
     } catch (err) {
@@ -1033,23 +1025,25 @@ function registerIpcHandlers() {
       const safeFolder = sanitizeWinName(payload && payload.folderName, 'General');
       const safeFile = sanitizeWinName(payload && payload.fileName, 'file');
       const targetDir = path.join(cfg.folderPath, safeFolder);
-      fs.mkdirSync(targetDir, { recursive: true });
-
-      let buffer = null;
+      let finalPath;
       if (payload && payload.bytes) {
-        buffer = Buffer.from(payload.bytes);
+        const bytes = Buffer.from(payload.bytes);
+        if (!bytes.length) return { ok: false, reason: 'empty' };
+        ({ finalPath } = await saveStream([bytes], targetDir, safeFile, bytes.length));
       } else if (payload && typeof payload.fileUrl === 'string' && payload.fileUrl.startsWith('https://')) {
         const res = await fetch(payload.fileUrl);
-        if (!res.ok) throw new Error('Download failed');
-        buffer = Buffer.from(await res.arrayBuffer());
-      }
-
-      if (!buffer || buffer.length === 0) {
+        if (!res.ok || !res.body) throw new Error('Download failed');
+        // Fetch decodes compressed responses, whose wire length can differ.
+        const expected = res.headers.has('content-encoding') ? null : res.headers.get('content-length');
+        try {
+          ({ finalPath } = await saveStream(res.body, targetDir, safeFile, expected));
+        } finally {
+          if (!res.body.locked) await res.body.cancel().catch(() => {});
+        }
+      } else {
         return { ok: false, reason: 'empty' };
       }
 
-      const finalPath = getUniqueFilePath(targetDir, safeFile);
-      await fs.promises.writeFile(finalPath, buffer);
       const mime = inferMimeFromFileName(safeFile);
       const localFileUrl = `http://127.0.0.1:${LAN_HTTP_PORT}/file?path=${encodeURIComponent(finalPath)}&mime=${encodeURIComponent(mime)}`;
       return { ok: true, savedPath: finalPath, fileUrl: localFileUrl };
