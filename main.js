@@ -109,7 +109,17 @@ function safeDecode(val) {
   }
 }
 
+function installerMime(fileName) {
+  switch (path.extname(String(fileName || '').trim()).toLowerCase()) {
+    case '.apk': return 'application/vnd.android.package-archive';
+    case '.exe': return 'application/vnd.microsoft.portable-executable';
+    default: return '';
+  }
+}
+
 function inferMimeFromFileName(fileName) {
+  const installer = installerMime(fileName);
+  if (installer) return installer;
   const ext = path.extname(String(fileName || '')).toLowerCase();
   const map = {
     '.jpg': 'image/jpeg',
@@ -553,8 +563,16 @@ function startFastLanServers() {
           res.end('Not found');
           return;
         }
-        const mime = parsedUrl.searchParams.get('mime') || inferMimeFromFileName(fileResolved);
-        res.writeHead(200, { 'Content-Type': mime });
+        if (installerMime(fileResolved)) {
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(path.basename(fileResolved)).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16)),
+            'X-Content-Type-Options': 'nosniff'
+          });
+        } else {
+          const mime = parsedUrl.searchParams.get('mime') || inferMimeFromFileName(fileResolved);
+          res.writeHead(200, { 'Content-Type': mime });
+        }
         await pipeline(fs.createReadStream(fileResolved), res).catch(() => res.destroy());
         return;
       }
@@ -617,10 +635,10 @@ function startFastLanServers() {
           safeDecode(h['x-mime-type']) ||
           safeDecode(h['content-type']) ||
           '';
-        const mimeType =
-          rawMime && rawMime !== 'application/octet-stream'
+        const mimeType = installerMime(fileName) ||
+          (rawMime && rawMime !== 'application/octet-stream'
             ? rawMime.split(';')[0].trim()
-            : inferMimeFromFileName(fileName);
+            : inferMimeFromFileName(fileName));
         const note =
           safeDecode(parsedUrl.searchParams.get('note')) ||
           safeDecode(h['x-note']) ||
@@ -691,10 +709,10 @@ function startFastLanServers() {
           safeDecode(h['x-file-type']) ||
           safeDecode(h['content-type']) ||
           '';
-        const mimeType =
-          rawMime && rawMime !== 'application/octet-stream'
+        const mimeType = installerMime(fileName) ||
+          (rawMime && rawMime !== 'application/octet-stream'
             ? rawMime.split(';')[0].trim()
-            : inferMimeFromFileName(fileName);
+            : inferMimeFromFileName(fileName));
         const taskTag =
           safeDecode(parsedUrl.searchParams.get('taskTag')) ||
           safeDecode(parsedUrl.searchParams.get('action')) ||
@@ -880,7 +898,7 @@ function registerIpcHandlers() {
         const ip = String((payload && payload.ip) || '').trim();
         const port = Number((payload && payload.port) || LAN_HTTP_PORT);
         const fileName = String((payload && payload.fileName) || 'file');
-        const mimeType = String((payload && payload.mimeType) || inferMimeFromFileName(fileName));
+        const mimeType = installerMime(fileName) || String((payload && payload.mimeType) || inferMimeFromFileName(fileName));
         const fromPc = String((payload && payload.fromPc) || activePcName);
         const toPc = String((payload && payload.toPc) || '');
         const note = String((payload && payload.note) || '');
