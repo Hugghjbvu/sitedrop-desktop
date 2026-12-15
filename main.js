@@ -545,6 +545,61 @@ async function saveStream(source, targetDir, name, expected) {
   }
 }
 
+// Bind incoming Android uploads to a Firebase identity. Never promote a
+// display name, device ID or bare UID to a private conversation.
+const LAN_PROJECT = 'awesome-aggregator-1knl3';
+const keyEndpoint = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let signingKeys = new Map();
+let keysExpire = 0;
+let retryKeysAfter = 0;
+let pendingKeys;
+
+async function lanSigningKey(kid) {
+  const now = Date.now();
+  if (now < keysExpire && signingKeys.has(kid)) return signingKeys.get(kid);
+  if (!pendingKeys && now >= retryKeysAfter) {
+    retryKeysAfter = now + 30000;
+    pendingKeys = (async () => {
+      const response = await fetch(keyEndpoint, {
+        redirect: 'error', signal: AbortSignal.timeout(3500)
+      });
+      if (!response.ok) throw new Error('Key service unavailable');
+      const age = /max-age=(\d+)/i.exec(response.headers.get('cache-control') || '');
+      const keys = new Map(Object.entries(await response.json()).map(([id, pem]) =>
+        [id, require('node:crypto').createPublicKey(pem)]));
+      signingKeys = keys;
+      keysExpire = Date.now() + Math.min(Number(age?.[1] || 0), 86400) * 1000;
+      return keys;
+    })().finally(() => { pendingKeys = null; });
+  }
+  return pendingKeys ? (await pendingKeys).get(kid) : undefined;
+}
+
+async function verifiedLanSender(headers, query) {
+  try {
+    const token = headers['x-auth-token'];
+    if (!token || token.length > 12000) return;
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts.every(p => /^[A-Za-z0-9_-]+$/.test(p))) return;
+    const [head, body, signature] = parts;
+    const { alg, kid } = JSON.parse(Buffer.from(head, 'base64url'));
+    if (alg !== 'RS256' || typeof kid !== 'string' || !kid) return;
+    const { aud, iss, sub, exp, iat, auth_time } = JSON.parse(Buffer.from(body, 'base64url'));
+    const now = Math.floor(Date.now() / 1000);
+    if (aud !== LAN_PROJECT || iss !== 'https://securetoken.google.com/' + LAN_PROJECT ||
+        typeof sub !== 'string' || !/^[a-zA-Z0-9_-]{6,128}$/.test(sub) ||
+        ![exp, iat, auth_time].every(Number.isSafeInteger) ||
+        exp <= now || iat > now || auth_time > now || auth_time <= 0 ||
+        (headers['x-sender-uid'] && headers['x-sender-uid'] !== sub) ||
+        query.getAll('senderUid').some(value => value !== sub)) return;
+    const key = await lanSigningKey(kid);
+    if (key && require('node:crypto').verify('RSA-SHA256', Buffer.from(head + '.' + body),
+        key, Buffer.from(signature, 'base64url'))) return sub;
+  } catch {
+    // Offline or malformed credentials: preserve the file in read-only history.
+  }
+}
+
 function startFastLanServers() {
   try {
     const handleRequest = async (req, res) => {
@@ -773,7 +828,10 @@ function startFastLanServers() {
         const safeFile = sanitizeWinName(fileName, 'file');
         const targetDir = path.join(baseDir, folderName);
         try {
-          const { finalPath, bytesReceived } = await receiveLanFile(req, targetDir, safeFile);
+          const [{ finalPath, bytesReceived }, senderUid] = await Promise.all([
+            receiveLanFile(req, targetDir, safeFile),
+            verifiedLanSender(h, parsedUrl.searchParams)
+          ]);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, transferId, fileSize: bytesReceived, pcName: activePcName }));
 
@@ -785,6 +843,8 @@ function startFastLanServers() {
             const localFileUrl = `http://127.0.0.1:${LAN_HTTP_PORT}/file?path=${encodeURIComponent(finalPath)}&mime=${encodeURIComponent(mimeType)}`;
             mainWindow.webContents.send('sitedrop:lan-file-received', {
               transferId,
+              senderUid,
+              forwarded: h['x-forwarded'] === 'true',
               senderName,
               senderRole,
               fileName,
